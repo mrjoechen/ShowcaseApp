@@ -101,6 +101,9 @@ fun SlideImagePager(
     ImagePrefetchWindow(current.data, current.ready, next)
   }
 
+  androidx.compose.runtime.CompositionLocalProvider(
+    LocalSlideshowInterval provides switchDuration
+  ) {
   PagerMediaViewport(
     state = pagerState,
     modifier = Modifier.fillMaxSize(),
@@ -181,6 +184,7 @@ fun SlideImagePager(
     )
 
     ChangePage(pagerState, showOpButton)
+  }
   }
 }
 

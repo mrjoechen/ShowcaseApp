@@ -55,6 +55,7 @@ fun PagerItem(
                 contentScale = state.contentScale,
                 active = playing,
                 muted = LocalVideoMuted.current,
+                minDurationMillis = LocalSlideshowInterval.current,
                 onLoadingChanged = { isLoading ->
                     if (isLoading) state.loading() else state.loading = false
                 },

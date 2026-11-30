@@ -319,6 +319,14 @@ fun MainPlayContentPage(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalPlaybackActive provides playbackActive,
         LocalVideoMuted provides settings.muteVideo,
+        LocalSlideshowInterval provides when (settings.showcaseMode) {
+            SHOWCASE_MODE_SLIDE -> getInterval(settings.slideMode.intervalTimeUnit, settings.slideMode.intervalTime)
+            SHOWCASE_MODE_FADE -> getInterval(settings.fadeMode.intervalTimeUnit, settings.fadeMode.intervalTime)
+            SHOWCASE_MODE_CALENDER -> getInterval(settings.calenderMode.intervalTimeUnit, settings.calenderMode.intervalTime)
+            SHOWCASE_MODE_FRAME_WALL -> settings.frameWallMode.interval * 1000L
+            SHOWCASE_MODE_BENTO -> settings.bentoMode.interval * 1000L
+            else -> getInterval(settings.slideMode.intervalTimeUnit, settings.slideMode.intervalTime)
+        },
     ) {
     AiPlaybackContext(settings, playbackActive) {
             Surface(Modifier.pointerInput(timeCardVisibility) {

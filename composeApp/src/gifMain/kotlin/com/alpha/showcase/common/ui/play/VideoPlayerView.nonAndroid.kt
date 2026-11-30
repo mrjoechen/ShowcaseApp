@@ -15,6 +15,7 @@ internal actual fun PlatformVideoPlayer(
     contentScale: ContentScale,
     active: Boolean,
     muted: Boolean,
+    minDurationMillis: Long,
     onLoadingChanged: (Boolean) -> Unit,
     onError: (String) -> Unit,
     onCompleted: () -> Unit,
