@@ -3,7 +3,6 @@ package com.alpha.showcase.common.ui.play
 import AndroidApp
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.util.Log
@@ -39,9 +38,8 @@ import java.io.FileOutputStream
 private const val MAX_VIDEO_CACHE_BYTES = 500L * 1024L * 1024L
 
 private sealed interface ResolvedVideoSource {
-    val rotationDegrees: Int
-    data class LocalFile(val path: String, override val rotationDegrees: Int) : ResolvedVideoSource
-    data class RemoteUrl(val url: String, val headers: Map<String, String>, override val rotationDegrees: Int = 0) : ResolvedVideoSource
+    data class LocalFile(val path: String) : ResolvedVideoSource
+    data class RemoteUrl(val url: String, val headers: Map<String, String>) : ResolvedVideoSource
 }
 
 @Composable
@@ -176,7 +174,6 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
 
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
-    private var rotationDegrees: Int = 0
 
     private var prepared: Boolean = false
     private var active: Boolean = false
@@ -211,7 +208,6 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
         this.onCompletedCallback = onCompleted
         this.completed = false
         this.prepared = false
-        this.rotationDegrees = source.rotationDegrees
         this.playSegmentStartTime = 0L
         this.totalPlayTimeMillis = 0L
         this.hasCompletedAtLeastOnce = false
@@ -234,16 +230,6 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
                 videoHeight = height
                 applyTransform()
             }
-            mp.setOnInfoListener { _, what, extra ->
-                // MEDIA_INFO_VIDEO_ROTATION = 10001 (API 28+)
-                if (what == 10001 && extra in setOf(0, 90, 180, 270)) {
-                    if (rotationDegrees != extra) {
-                        rotationDegrees = extra
-                        applyTransform()
-                    }
-                }
-                false
-            }
             mp.setOnPreparedListener { player ->
                 if (released) return@setOnPreparedListener
                 prepared = true
@@ -252,15 +238,21 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
                 applyTransform()
                 applyVolume()
                 onPrepared()
-                Log.i("ShowcaseVideo", "Prepared video: ${videoWidth}x${videoHeight} rot=$rotationDegrees active=$active minDuration=$minDurationMillis")
+                Log.i(
+                    "ShowcaseVideo",
+                    "Prepared video: ${videoWidth}x${videoHeight} active=${this.active} minDuration=${this.minDurationMillis}",
+                )
                 if (this.active) {
                     startPlayback()
                 }
             }
             mp.setOnCompletionListener {
-                if (released) return@setOnCompletionListener
+                if (released || completed) return@setOnCompletionListener
                 val elapsed = currentElapsedPlayTime()
-                Log.i("ShowcaseVideo", "Video cycle completed: elapsed=${elapsed}ms minDuration=${this.minDurationMillis}ms active=$active")
+                Log.i(
+                    "ShowcaseVideo",
+                    "Video cycle completed: elapsed=${elapsed}ms minDuration=${this.minDurationMillis}ms active=${this.active}",
+                )
                 if (this.minDurationMillis > 0L && elapsed < this.minDurationMillis) {
                     // Shorter than slideshow interval -> loop/replay until interval completes
                     hasCompletedAtLeastOnce = true
@@ -397,17 +389,12 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
         val vh = view.height.toFloat()
         if (vw <= 0f || vh <= 0f || videoWidth <= 0 || videoHeight <= 0) return
 
-        val matrix = Matrix()
-        val centerX = vw / 2f
-        val centerY = vh / 2f
-
-        val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
-        val isRotated = (normalizedRotation == 90 || normalizedRotation == 270)
-        val visualVideoWidth = if (isRotated) videoHeight.toFloat() else videoWidth.toFloat()
-        val visualVideoHeight = if (isRotated) videoWidth.toFloat() else videoHeight.toFloat()
-
+        // On Android API 21+ (minSdk = 24), MediaPlayer/NuPlayer already applies MP4 rotation
+        // metadata to the output SurfaceTexture (NATIVE_WINDOW_SET_BUFFERS_TRANSFORM) and reports
+        // post-rotation display dimensions via getVideoWidth()/getVideoHeight().
+        // Applying rotationDegrees again in TextureView's Matrix would double-rotate or swap axes.
         val viewAspect = vw / vh
-        val videoAspect = visualVideoWidth / visualVideoHeight
+        val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
 
         val targetDisplayWidth: Float
         val targetDisplayHeight: Float
@@ -430,18 +417,16 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
             }
         }
 
-        if (normalizedRotation != 0) {
-            matrix.postRotate(normalizedRotation.toFloat(), centerX, centerY)
-        }
+        val scaleX = targetDisplayWidth / vw
+        val scaleY = targetDisplayHeight / vh
 
-        val currentSpanX = if (isRotated) vh else vw
-        val currentSpanY = if (isRotated) vw else vh
-
-        val scaleX = targetDisplayWidth / currentSpanX
-        val scaleY = targetDisplayHeight / currentSpanY
-
-        matrix.postScale(scaleX, scaleY, centerX, centerY)
+        val matrix = Matrix()
+        matrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
         view.setTransform(matrix)
+        Log.d(
+            "ShowcaseVideo",
+            "applyTransform: view=${vw.toInt()}x${vh.toInt()} video=${videoWidth}x${videoHeight} scale=$contentScale sx=$scaleX sy=$scaleY",
+        )
     }
 
     fun release() {
@@ -475,23 +460,23 @@ private suspend fun resolveVideoSource(raw: Any): ResolvedVideoSource = withCont
             val scheme = data.path.substringBefore("://").lowercase()
             if (scheme in setOf("smb", "ftp", "sftp")) {
                 val cached = cacheNetworkVideo(data)
-                ResolvedVideoSource.LocalFile(cached.absolutePath, readVideoRotation(cached.absolutePath))
+                ResolvedVideoSource.LocalFile(cached.absolutePath)
             } else if (scheme == "http" || scheme == "https") {
-                ResolvedVideoSource.RemoteUrl(data.path, emptyMap(), readRemoteVideoRotation(data.path, emptyMap()))
+                ResolvedVideoSource.RemoteUrl(data.path, emptyMap())
             } else {
-                ResolvedVideoSource.LocalFile(data.path, readVideoRotation(data.path))
+                ResolvedVideoSource.LocalFile(data.path)
             }
         }
         is UrlWithAuth -> {
             val headers = mapOf(data.key to data.value)
-            ResolvedVideoSource.RemoteUrl(data.url, headers, readRemoteVideoRotation(data.url, headers))
+            ResolvedVideoSource.RemoteUrl(data.url, headers)
         }
         is String -> {
             val lower = data.lowercase()
             if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                ResolvedVideoSource.RemoteUrl(data, emptyMap(), readRemoteVideoRotation(data, emptyMap()))
+                ResolvedVideoSource.RemoteUrl(data, emptyMap())
             } else {
-                ResolvedVideoSource.LocalFile(data, readVideoRotation(data))
+                ResolvedVideoSource.LocalFile(data)
             }
         }
         else -> throw IllegalArgumentException("Unsupported video source: ${data::class.simpleName}")
@@ -548,29 +533,5 @@ private fun pruneVideoCache(cacheDir: File, keep: File) {
         if (file.delete()) {
             total -= len
         }
-    }
-}
-
-private fun readVideoRotation(path: String): Int {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(path)
-        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-    } catch (_: Exception) {
-        0
-    } finally {
-        runCatching { retriever.release() }
-    }
-}
-
-private fun readRemoteVideoRotation(url: String, headers: Map<String, String>): Int {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(url, headers)
-        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-    } catch (_: Exception) {
-        0
-    } finally {
-        runCatching { retriever.release() }
     }
 }
