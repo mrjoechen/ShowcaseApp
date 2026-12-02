@@ -69,6 +69,7 @@ import com.alpha.showcase.common.ui.view.DataNotFoundAnim
 import com.alpha.showcase.common.ui.view.CircleLoadingIndicator
 import com.alpha.showcase.common.ui.vm.UiState
 import com.alpha.showcase.common.ui.vm.succeeded
+import com.alpha.showcase.common.utils.Log
 import com.alpha.showcase.common.utils.ToastUtil
 import getScreenFeature
 import getPlatform
@@ -146,7 +147,12 @@ internal suspend fun <T> runPagingSession(
 }
 
 @Composable
-fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
+fun PlayPage(
+    remoteApi: RemoteApi,
+    onLoadSuccess: () -> Unit = {},
+    onBack: () -> Unit = {},
+) {
+    val latestOnLoadSuccess by rememberUpdatedState(onLoadSuccess)
 
     val closeButtonVisibility = rememberCloseButtonVisibilityState()
 
@@ -191,8 +197,10 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
             var pagingState: UiState<PagingPlayItems> by remember(remoteApi) {
                 mutableStateOf(UiState.Loading)
             }
+            var retryAttempt by remember(remoteApi) { mutableStateOf(0) }
+            var consecutiveFailures by remember(remoteApi) { mutableStateOf(0) }
 
-            LaunchedEffect(remoteApi, settingsState) {
+            LaunchedEffect(remoteApi, settingsState, retryAttempt) {
                 pagingState = UiState.Loading
                 val settings = (settingsState as? UiState.Content)?.data ?: return@LaunchedEffect
 
@@ -201,26 +209,60 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                     getPlatform().preparePhotoLocationAccess()
                 }
 
-                runPagingSession(
-                    warningDelayMillis = LOADING_WARNING_TIME,
-                    shouldWarn = remoteApi is RcloneRemoteApi,
-                    load = { sessionScope ->
-                        PlayViewModel.getPagedImageFileInfo(
-                            remoteApi,
-                            settings.recursiveDirContent,
-                            settings.supportVideo && supportsVideoForShowcaseMode(settings.showcaseMode),
-                            settings.sortRule,
-                            sessionScope,
-                            isPlaybackActive = { latestPlaybackVisible },
-                        )
-                    },
-                    onLoaded = { pagingState = it },
-                    onWarning = {
-                        ToastUtil.toast(
-                            getString(Res.string.the_number_of_files_may_be_too_large_please_wait)
-                        )
-                    },
-                )
+                try {
+                    runPagingSession(
+                        warningDelayMillis = LOADING_WARNING_TIME,
+                        shouldWarn = remoteApi is RcloneRemoteApi,
+                        load = { sessionScope ->
+                            PlayViewModel.getPagedImageFileInfo(
+                                remoteApi,
+                                settings.recursiveDirContent,
+                                settings.supportVideo && supportsVideoForShowcaseMode(settings.showcaseMode),
+                                settings.sortRule,
+                                sessionScope,
+                                isPlaybackActive = { latestPlaybackVisible },
+                            )
+                        },
+                        onLoaded = { state ->
+                            pagingState = state
+                            if (state is UiState.Content && state.data.size > 0) {
+                                consecutiveFailures = 0
+                                latestOnLoadSuccess()
+                            } else {
+                                consecutiveFailures += 1
+                            }
+                        },
+                        onWarning = {
+                            ToastUtil.toast(
+                                getString(Res.string.the_number_of_files_may_be_too_large_please_wait)
+                            )
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("PlayPage", "Failed to load source ${remoteApi.name}: ${e.message}")
+                    consecutiveFailures += 1
+                    pagingState = UiState.Error(e.message ?: "Failed to load source")
+                }
+            }
+
+            val shouldAutoRetry = pagingState is UiState.Error ||
+                (pagingState is UiState.Content && (pagingState as UiState.Content<PagingPlayItems>).data.size == 0)
+            LaunchedEffect(shouldAutoRetry, retryAttempt, playbackVisible) {
+                if (shouldAutoRetry && playbackVisible) {
+                    val backoffMs = when {
+                        consecutiveFailures <= 1 -> 10_000L
+                        consecutiveFailures == 2 -> 15_000L
+                        else -> 30_000L
+                    }
+                    Log.w(
+                        "PlayPage",
+                        "Source ${remoteApi.name} failed or empty (attempt=$consecutiveFailures), retrying in ${backoffMs}ms",
+                    )
+                    delay(backoffMs)
+                    retryAttempt += 1
+                }
             }
 
             pagingState.let {
