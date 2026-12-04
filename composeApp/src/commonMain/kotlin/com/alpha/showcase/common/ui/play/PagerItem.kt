@@ -48,6 +48,18 @@ fun PagerItem(
     if (data.isVideo()) {
         val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
         val playing = active && LocalPlaybackActive.current && lifecycleState == Lifecycle.State.RESUMED
+        val latestOnComplete by rememberUpdatedState(onComplete)
+        // Self-healing: if a video permanently fails to load/play while active, automatically
+        // skip to the next item after a short pause (and keep retrying if a scroll was in progress).
+        LaunchedEffect(state, state.error, playing) {
+            if (state.error != null && playing) {
+                delay(1_500)
+                while (true) {
+                    latestOnComplete(data)
+                    delay(2_000)
+                }
+            }
+        }
         Box(modifier.clipToBounds().background(Color.Black)) {
             PlatformVideoPlayer(
                 data = data,
@@ -61,10 +73,9 @@ fun PagerItem(
                 },
                 onError = { msg ->
                     state.failed(mediaLoadError(state, msg))
-                    onComplete(data)
                 },
                 onCompleted = {
-                    onComplete(data)
+                    latestOnComplete(data)
                 },
             )
             var showLoadingIndicator by remember(state) { mutableStateOf(false) }

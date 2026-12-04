@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -40,6 +41,7 @@ import androidx.compose.ui.util.lerp
 import com.alpha.showcase.common.ui.settings.SHOWCASE_MODE_SLIDE
 import isDesktop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import showcaseapp.composeapp.generated.resources.Res
@@ -76,10 +78,15 @@ fun SlideImagePager(
   val focusRequester = remember { FocusRequester() }
   val videoAdvanceScope = rememberCoroutineScope()
   fun advanceAfterVideoIfCurrent(page: Int, item: Any) {
-    if (item.isVideo() && page == pagerState.currentPage && !pagerState.isScrollInProgress && pagingItems.size > 1) {
+    if (item.isVideo() && page == pagerState.currentPage && pagingItems.size > 1) {
       videoAdvanceScope.launch {
-        val next = if (pagerState.canScrollForward) pagerState.currentPage + 1 else 0
-        pagerState.animateScrollToPage(next, animationSpec = tween(1500))
+        if (pagerState.isScrollInProgress) {
+          snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+        }
+        if (page == pagerState.currentPage && pagingItems.size > 1) {
+          val next = if (pagerState.canScrollForward) pagerState.currentPage + 1 else 0
+          pagerState.animateScrollToPage(next, animationSpec = tween(1500))
+        }
       }
     }
   }

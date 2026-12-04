@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,7 +36,10 @@ import okio.ByteString.Companion.encodeUtf8
 import java.io.File
 import java.io.FileOutputStream
 
-private const val MAX_VIDEO_CACHE_BYTES = 500L * 1024L * 1024L
+private const val MAX_VIDEO_CACHE_BYTES = 150L * 1024L * 1024L
+private const val VIDEO_LOAD_TIMEOUT_MILLIS = 45_000L
+private const val VIDEO_RETRY_DELAY_MILLIS = 800L
+private const val MAX_VIDEO_RETRIES = 1
 
 private sealed interface ResolvedVideoSource {
     data class LocalFile(val path: String) : ResolvedVideoSource
@@ -64,22 +68,68 @@ internal actual fun PlatformVideoPlayer(
     val latestOnCompleted by rememberUpdatedState(onCompleted)
 
     var resolvedSource by remember(data) { mutableStateOf<ResolvedVideoSource?>(null) }
+    var retryCount by remember(data) { mutableIntStateOf(0) }
+    var hasPrepared by remember(data) { mutableStateOf(false) }
+    var terminalError by remember(data) { mutableStateOf(false) }
+    val controller = remember(data) { AndroidVideoController(coroutineScope) }
 
-    LaunchedEffect(data) {
+    fun handlePlaybackFailure(source: ResolvedVideoSource?, msg: String) {
+        controller.release()
+        if (source is ResolvedVideoSource.LocalFile) {
+            deleteIfCachedVideo(source.path)
+        }
+        if (retryCount < MAX_VIDEO_RETRIES) {
+            Log.w("ShowcaseVideo", "Playback error ($msg), scheduling retry #${retryCount + 1}")
+            hasPrepared = false
+            resolvedSource = null
+            retryCount += 1
+        } else {
+            Log.e("ShowcaseVideo", "Playback failed permanently after $retryCount retries: $msg")
+            terminalError = true
+            latestOnLoadingChanged(false)
+            latestOnError(msg)
+        }
+    }
+
+    // Only resolve/prepare MediaPlayer when this page is active so off-screen pager items
+    // (beyondViewportPageCount = 1) never compete for limited hardware OMX decoders.
+    LaunchedEffect(data, active, retryCount) {
+        if (!active) {
+            controller.release()
+            resolvedSource = null
+            hasPrepared = false
+            terminalError = false
+            retryCount = 0
+            latestOnLoadingChanged(false)
+            return@LaunchedEffect
+        }
+        if (terminalError) return@LaunchedEffect
         resolvedSource = null
+        hasPrepared = false
         latestOnLoadingChanged(true)
+        if (retryCount > 0) {
+            delay(VIDEO_RETRY_DELAY_MILLIS)
+        }
         try {
-            resolvedSource = resolveVideoSource(data)
+            resolvedSource = resolveVideoSource(data, forceRefresh = retryCount > 0)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("ShowcaseVideo", "Failed to resolve video source: ${e.message}", e)
-            latestOnLoadingChanged(false)
-            latestOnError(e.message ?: "Failed to load video")
+            handlePlaybackFailure(null, e.message ?: "Failed to load video")
         }
     }
 
-    val controller = remember(data) { AndroidVideoController(coroutineScope) }
+    // Watchdog so a stalled SMB transfer or hung MediaPlayer.prepareAsync() cannot freeze the slideshow.
+    LaunchedEffect(data, active, retryCount, hasPrepared, terminalError) {
+        if (active && !hasPrepared && !terminalError) {
+            delay(VIDEO_LOAD_TIMEOUT_MILLIS)
+            if (!hasPrepared && !terminalError) {
+                Log.e("ShowcaseVideo", "Video load/prepare timed out after ${VIDEO_LOAD_TIMEOUT_MILLIS}ms")
+                handlePlaybackFailure(resolvedSource, "Video load timeout")
+            }
+        }
+    }
 
     LaunchedEffect(active, resolvedSource) {
         controller.setActive(active)
@@ -104,8 +154,8 @@ internal actual fun PlatformVideoPlayer(
     }
 
     val source = resolvedSource
-    if (source != null) {
-        androidx.compose.runtime.key(source) {
+    if (active && source != null && !terminalError) {
+        androidx.compose.runtime.key(source, retryCount) {
             AndroidView(
                 modifier = modifier,
                 factory = { context ->
@@ -125,10 +175,12 @@ internal actual fun PlatformVideoPlayer(
                                     active = latestActive,
                                     muted = latestMuted,
                                     minDurationMillis = latestMinDuration,
-                                    onPrepared = { latestOnLoadingChanged(false) },
-                                    onError = { msg ->
+                                    onPrepared = {
+                                        hasPrepared = true
                                         latestOnLoadingChanged(false)
-                                        latestOnError(msg)
+                                    },
+                                    onError = { msg ->
+                                        handlePlaybackFailure(source, msg)
                                     },
                                     onCompleted = { latestOnCompleted() },
                                 )
@@ -220,7 +272,13 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
         try {
             mp.setSurface(newSurface)
             when (source) {
-                is ResolvedVideoSource.LocalFile -> mp.setDataSource(source.path)
+                is ResolvedVideoSource.LocalFile -> {
+                    val file = File(source.path)
+                    if (!file.exists() || file.length() <= 0L) {
+                        throw IllegalStateException("Video file missing or empty: ${file.name}")
+                    }
+                    mp.setDataSource(source.path)
+                }
                 is ResolvedVideoSource.RemoteUrl -> {
                     mp.setDataSource(AndroidApp, Uri.parse(source.url), source.headers)
                 }
@@ -453,13 +511,29 @@ private class AndroidVideoController(private val scope: CoroutineScope) {
     }
 }
 
-private suspend fun resolveVideoSource(raw: Any): ResolvedVideoSource = withContext(Dispatchers.IO) {
+private fun videoCacheDir(): File {
+    val baseDir = AndroidApp.externalCacheDir ?: AndroidApp.cacheDir
+    return File(baseDir, "video_cache")
+}
+
+private fun deleteIfCachedVideo(path: String) {
+    runCatching {
+        val cacheCanonical = videoCacheDir().canonicalPath
+        val file = File(path)
+        if (file.canonicalPath.startsWith(cacheCanonical) && file.exists()) {
+            Log.w("ShowcaseVideo", "Deleting potentially corrupted cached video: ${file.name}")
+            file.delete()
+        }
+    }
+}
+
+private suspend fun resolveVideoSource(raw: Any, forceRefresh: Boolean = false): ResolvedVideoSource = withContext(Dispatchers.IO) {
     val data = if (raw is DataWithType) raw.data else raw
     when (data) {
         is NetworkFile -> {
             val scheme = data.path.substringBefore("://").lowercase()
             if (scheme in setOf("smb", "ftp", "sftp")) {
-                val cached = cacheNetworkVideo(data)
+                val cached = cacheNetworkVideo(data, forceRefresh = forceRefresh)
                 ResolvedVideoSource.LocalFile(cached.absolutePath)
             } else if (scheme == "http" || scheme == "https") {
                 ResolvedVideoSource.RemoteUrl(data.path, emptyMap())
@@ -483,13 +557,15 @@ private suspend fun resolveVideoSource(raw: Any): ResolvedVideoSource = withCont
     }
 }
 
-private suspend fun cacheNetworkVideo(file: NetworkFile): File {
-    val baseDir = AndroidApp.externalCacheDir ?: AndroidApp.cacheDir
-    val cacheDir = File(baseDir, "video_cache").apply { mkdirs() }
+private suspend fun cacheNetworkVideo(file: NetworkFile, forceRefresh: Boolean = false): File {
+    val cacheDir = videoCacheDir().apply { mkdirs() }
     val ext = file.fileName.substringAfterLast('.', "mp4").lowercase().take(8)
     val key = "${file.remote.name}|${file.path}|${file.size}|${file.modTime}".encodeUtf8().sha256().hex()
     val target = File(cacheDir, "$key.$ext")
-    if (target.exists() && target.length() > 0L && (file.size <= 0L || target.length() == file.size)) {
+    if (forceRefresh && target.exists()) {
+        runCatching { target.delete() }
+    }
+    if (!forceRefresh && target.exists() && target.length() > 0L && (file.size <= 0L || target.length() == file.size)) {
         target.setLastModified(System.currentTimeMillis())
         return target
     }

@@ -85,6 +85,9 @@ fun FadeLayout(
             if (size > 1) currentImageIndex = (currentImageIndex + 1) % size
         }
 
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalSlideshowInterval provides switchDuration
+        ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -125,7 +128,7 @@ fun FadeLayout(
                     if (entry === mediaState) {
                         currentData = it
                         val size = pagingItems.size
-                        if (size > 0 && targetState.isVideo()) {
+                        if (size > 1 && targetState.isVideo()) {
                             currentImageIndex = (currentImageIndex + 1) % size
                         }
                     }
@@ -157,6 +160,7 @@ fun FadeLayout(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
+        }
         }
     } else {
         DataNotFoundAnim()
