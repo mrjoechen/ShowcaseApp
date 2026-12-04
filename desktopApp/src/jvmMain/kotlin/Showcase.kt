@@ -190,8 +190,10 @@ class Showcase{
                 icon = icon
             ) {
                 ShowcaseAppProviders {
-                    PlayPage(source) {
-                        updateLatestSource(source)
+                    PlayPage(
+                        remoteApi = source,
+                        onLoadSuccess = { updateLatestSource(source) },
+                    ) {
                         playbackWindowSource = null
                     }
                 }

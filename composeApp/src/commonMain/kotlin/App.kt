@@ -137,6 +137,8 @@ import com.alpha.showcase.common.utils.decodeBase64UrlSafe
 import com.alpha.showcase.common.utils.encodeBase64UrlSafe
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -256,25 +258,37 @@ fun MainApp(
                                 navController.popBackStack()
                             }
                         } else {
-                            PlayPage(source) {
+                            LaunchedEffect(source.name) {
+                                firstOpen = false
+                            }
+                            var latestSourceSaved by remember(source.name) { mutableStateOf(false) }
+                            PlayPage(
+                                remoteApi = source,
+                                onLoadSuccess = {
+                                    if (!latestSourceSaved) {
+                                        latestSourceSaved = true
+                                        scope.launch {
+                                            val preference = SettingsViewModel.generalPreferenceFlow
+                                                .filterIsInstance<UiState.Content<com.alpha.showcase.common.ui.settings.GeneralPreference>>()
+                                                .first()
+                                                .data
+                                            if (preference.latestSource != source.name) {
+                                                SettingsViewModel.updatePreference(
+                                                    preference.copy(
+                                                        latestSource = source.name
+                                                    ),
+                                                    expectedPreference = preference,
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                            ) {
                                 if (navController.currentBackStackEntry?.destination?.route?.startsWith(
                                         Screen.Play.route
                                     ) == true
                                 ) {
                                     navController.popBackStack()
-                                }
-
-                                if (SettingsViewModel.generalPreferenceFlow.value is UiState.Content) {
-                                    val preference =
-                                        (SettingsViewModel.generalPreferenceFlow.value as UiState.Content).data
-                                    scope.launch {
-                                        SettingsViewModel.updatePreference(
-                                            preference.copy(
-                                                latestSource = source.name
-                                            ),
-                                            expectedPreference = preference,
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -316,10 +330,12 @@ fun MainApp(
                     if (autoOpen && latestSource.isNotBlank() && firstOpen) {
                         Log.d("autoOpen: $autoOpen, latestSource: $latestSource")
                         delay(5000)
-                        SourceViewModel.getSource(latestSource)?.apply {
-                            navController.navigate("${Screen.Play.route}/${name.encodeBase64UrlSafe()}")
+                        if (firstOpen && navController.currentBackStackEntry?.destination?.route == Screen.Home.route) {
+                            SourceViewModel.getSource(latestSource)?.apply {
+                                navController.navigate("${Screen.Play.route}/${name.encodeBase64UrlSafe()}")
+                            }
+                            firstOpen = false
                         }
-                        firstOpen = false
                     }
                 }
             }
@@ -351,12 +367,12 @@ fun ShowcaseAppProviders(
     val imageLoader = remember(context, currentGeneralPreference.cacheSize) {
         ImageLoader.Builder(context)
             .crossfade(true)
-            .maxBitmapSize(CoilSize(2560, 2560))
+            .maxBitmapSize(if (isAndroid()) CoilSize(1920, 1920) else CoilSize(2560, 2560))
             .fetcherCoroutineContext(Dispatchers.Default.limitedParallelism(8))
             .decoderCoroutineContext(Dispatchers.Default.limitedParallelism(4))
             .mediaMetadataCache(
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.25)
+                    .maxSizePercent(context, 0.35)
                     .build()
             ) {
                 add(MTPhotoFileKeyer())
@@ -372,7 +388,7 @@ fun ShowcaseAppProviders(
                     diskCache {
                         DiskCache.Builder()
                             .directory(imageCache)
-                            .maxSizeBytes(currentGeneralPreference.cacheSize * 1024 * 1024L)
+                            .maxSizeBytes(currentGeneralPreference.cacheSize.coerceAtLeast(200) * 1024L * 1024L)
                             .build()
                     }
                 }

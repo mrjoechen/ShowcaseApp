@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -40,6 +41,7 @@ import androidx.compose.ui.util.lerp
 import com.alpha.showcase.common.ui.settings.SHOWCASE_MODE_SLIDE
 import isDesktop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import showcaseapp.composeapp.generated.resources.Res
@@ -74,6 +76,20 @@ fun SlideImagePager(
   val mediaStates = rememberMediaItemStateStore(fitSize)
   val overlayConfig = MediaOverlayConfig.forStyle(SHOWCASE_MODE_SLIDE)
   val focusRequester = remember { FocusRequester() }
+  val videoAdvanceScope = rememberCoroutineScope()
+  fun advanceAfterVideoIfCurrent(page: Int, item: Any) {
+    if (item.isVideo() && page == pagerState.currentPage && pagingItems.size > 1) {
+      videoAdvanceScope.launch {
+        if (pagerState.isScrollInProgress) {
+          snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+        }
+        if (page == pagerState.currentPage && pagingItems.size > 1) {
+          val next = if (pagerState.canScrollForward) pagerState.currentPage + 1 else 0
+          pagerState.animateScrollToPage(next, animationSpec = tween(1500))
+        }
+      }
+    }
+  }
 
   var showOpButton by remember { mutableStateOf(false) }
 
@@ -84,6 +100,17 @@ fun SlideImagePager(
     }
   }
 
+  PrefetchNextImageEffect(fitSize = fitSize, key = countController) {
+    val page = pagerState.currentPage
+    val current = mediaStates.get(page, countController.item(page), fitSize)
+    val count = countController.displayCount
+    val next = if (count > 1) countController.item((page + 1) % count).takeIf { it.isImage() } else null
+    ImagePrefetchWindow(current.data, current.ready, next)
+  }
+
+  androidx.compose.runtime.CompositionLocalProvider(
+    LocalSlideshowInterval provides switchDuration
+  ) {
   PagerMediaViewport(
     state = pagerState,
     modifier = Modifier.fillMaxSize(),
@@ -96,6 +123,7 @@ fun SlideImagePager(
   ) {
     if (vertical) {
       VerticalPager(
+        beyondViewportPageCount = 1,
         state = pagerState, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
@@ -113,12 +141,14 @@ fun SlideImagePager(
             onInteraction = { mediaState.interact(overlayConfig, it) },
           ) {
             currentData = it
+            advanceAfterVideoIfCurrent(page, it)
             showOpButton = false
           }
         }
       }
     } else {
       HorizontalPager(
+        beyondViewportPageCount = 1,
         state = pagerState, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
@@ -136,6 +166,7 @@ fun SlideImagePager(
             onInteraction = { mediaState.interact(overlayConfig, it) },
           ) {
             currentData = it
+            advanceAfterVideoIfCurrent(page, it)
           }
         }
       }
@@ -160,6 +191,7 @@ fun SlideImagePager(
     )
 
     ChangePage(pagerState, showOpButton)
+  }
   }
 }
 

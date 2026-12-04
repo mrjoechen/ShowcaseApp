@@ -27,13 +27,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.alpha.showcase.common.components.ScreenControlEffect
 import com.alpha.showcase.common.networkfile.storage.remote.RcloneRemoteApi
@@ -44,6 +47,7 @@ import com.alpha.showcase.common.ui.confetti.LocalConfettiTrigger
 import com.alpha.showcase.common.ui.confetti.ScopedConfettiHost
 import com.alpha.showcase.common.ui.play.flip.FlipPager
 import com.alpha.showcase.common.ui.play.flip.FlipPagerOrientation
+import com.alpha.showcase.common.ui.settings.DEFAULT_DISPLAY_ROTATION
 import com.alpha.showcase.common.ui.settings.Settings
 import com.alpha.showcase.common.ui.settings.DisplayMode
 import com.alpha.showcase.common.ui.settings.FrameWallMode
@@ -65,6 +69,7 @@ import com.alpha.showcase.common.ui.view.DataNotFoundAnim
 import com.alpha.showcase.common.ui.view.CircleLoadingIndicator
 import com.alpha.showcase.common.ui.vm.UiState
 import com.alpha.showcase.common.ui.vm.succeeded
+import com.alpha.showcase.common.utils.Log
 import com.alpha.showcase.common.utils.ToastUtil
 import getScreenFeature
 import getPlatform
@@ -142,19 +147,28 @@ internal suspend fun <T> runPagingSession(
 }
 
 @Composable
-fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
+fun PlayPage(
+    remoteApi: RemoteApi,
+    onLoadSuccess: () -> Unit = {},
+    onBack: () -> Unit = {},
+) {
+    val latestOnLoadSuccess by rememberUpdatedState(onLoadSuccess)
 
     val closeButtonVisibility = rememberCloseButtonVisibilityState()
 
     var loadComplete by remember { mutableStateOf(false) }
 
     val settingsState by SettingsViewModel.settingsFlow.collectAsState()
+    val generalPreferenceState by SettingsViewModel.generalPreferenceFlow.collectAsState()
+    val displayRotation = (generalPreferenceState as? UiState.Content)?.data?.displayRotation
+        ?: DEFAULT_DISPLAY_ROTATION
 
     val screenFeature = remember(remoteApi) {
         getScreenFeature()
     }
 
     val playbackVisible = rememberPlaybackActive()
+    val latestPlaybackVisible by rememberUpdatedState(playbackVisible)
     val autoFullscreen = playFullScreenEnabled(settingsState) && playbackVisible
 
     ScreenControlEffect(
@@ -183,8 +197,10 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
             var pagingState: UiState<PagingPlayItems> by remember(remoteApi) {
                 mutableStateOf(UiState.Loading)
             }
+            var retryAttempt by remember(remoteApi) { mutableStateOf(0) }
+            var consecutiveFailures by remember(remoteApi) { mutableStateOf(0) }
 
-            LaunchedEffect(remoteApi, settingsState) {
+            LaunchedEffect(remoteApi, settingsState, retryAttempt) {
                 pagingState = UiState.Loading
                 val settings = (settingsState as? UiState.Content)?.data ?: return@LaunchedEffect
 
@@ -193,25 +209,60 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                     getPlatform().preparePhotoLocationAccess()
                 }
 
-                runPagingSession(
-                    warningDelayMillis = LOADING_WARNING_TIME,
-                    shouldWarn = remoteApi is RcloneRemoteApi,
-                    load = { sessionScope ->
-                        PlayViewModel.getPagedImageFileInfo(
-                            remoteApi,
-                            settings.recursiveDirContent,
-                            settings.supportVideo && supportsVideoForShowcaseMode(settings.showcaseMode),
-                            settings.sortRule,
-                            sessionScope,
-                        )
-                    },
-                    onLoaded = { pagingState = it },
-                    onWarning = {
-                        ToastUtil.toast(
-                            getString(Res.string.the_number_of_files_may_be_too_large_please_wait)
-                        )
-                    },
-                )
+                try {
+                    runPagingSession(
+                        warningDelayMillis = LOADING_WARNING_TIME,
+                        shouldWarn = remoteApi is RcloneRemoteApi,
+                        load = { sessionScope ->
+                            PlayViewModel.getPagedImageFileInfo(
+                                remoteApi,
+                                settings.recursiveDirContent,
+                                settings.supportVideo && supportsVideoForShowcaseMode(settings.showcaseMode),
+                                settings.sortRule,
+                                sessionScope,
+                                isPlaybackActive = { latestPlaybackVisible },
+                            )
+                        },
+                        onLoaded = { state ->
+                            pagingState = state
+                            if (state is UiState.Content && state.data.size > 0) {
+                                consecutiveFailures = 0
+                                latestOnLoadSuccess()
+                            } else {
+                                consecutiveFailures += 1
+                            }
+                        },
+                        onWarning = {
+                            ToastUtil.toast(
+                                getString(Res.string.the_number_of_files_may_be_too_large_please_wait)
+                            )
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("PlayPage", "Failed to load source ${remoteApi.name}: ${e.message}")
+                    consecutiveFailures += 1
+                    pagingState = UiState.Error(e.message ?: "Failed to load source")
+                }
+            }
+
+            val shouldAutoRetry = pagingState is UiState.Error ||
+                (pagingState is UiState.Content && (pagingState as UiState.Content<PagingPlayItems>).data.size == 0)
+            LaunchedEffect(shouldAutoRetry, retryAttempt, playbackVisible) {
+                if (shouldAutoRetry && playbackVisible) {
+                    val backoffMs = when {
+                        consecutiveFailures <= 1 -> 10_000L
+                        consecutiveFailures == 2 -> 15_000L
+                        else -> 30_000L
+                    }
+                    Log.w(
+                        "PlayPage",
+                        "Source ${remoteApi.name} failed or empty (attempt=$consecutiveFailures), retrying in ${backoffMs}ms",
+                    )
+                    delay(backoffMs)
+                    retryAttempt += 1
+                }
             }
 
             pagingState.let {
@@ -227,7 +278,13 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                         if (pagingState.succeeded && settingsState.succeeded) {
                             val settings = (settingsState as UiState.Content).data
                             if (it.data.size > 0) {
-                                MainPlayContentPage(it.data, settings)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .rotateLayout(displayRotation)
+                                ) {
+                                    MainPlayContentPage(it.data, settings)
+                                }
                                 loadComplete = true
                             } else {
                                 DataNotFoundAnim()
@@ -257,6 +314,35 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
 
 }
 
+private fun Modifier.rotateLayout(degrees: Int): Modifier {
+    val normalized = ((degrees % 360) + 360) % 360
+    if (normalized == 0) return this
+    val swapAxes = normalized == 90 || normalized == 270
+    return this.layout { measurable, constraints ->
+        val childConstraints = if (swapAxes) {
+            Constraints(
+                minWidth = constraints.minHeight,
+                maxWidth = constraints.maxHeight,
+                minHeight = constraints.minWidth,
+                maxHeight = constraints.maxWidth,
+            )
+        } else {
+            constraints
+        }
+        val placeable = measurable.measure(childConstraints)
+        val layoutWidth = if (swapAxes) placeable.height else placeable.width
+        val layoutHeight = if (swapAxes) placeable.width else placeable.height
+        layout(layoutWidth, layoutHeight) {
+            placeable.placeWithLayer(
+                x = (layoutWidth - placeable.width) / 2,
+                y = (layoutHeight - placeable.height) / 2,
+            ) {
+                rotationZ = normalized.toFloat()
+            }
+        }
+    }
+}
+
 internal fun playFullScreenEnabled(settingsState: UiState<Settings>): Boolean =
     (settingsState as? UiState.Content)?.data?.autoFullScreen == true
 
@@ -272,7 +358,18 @@ fun MainPlayContentPage(
     val timeCardVisibility = remember { TimeCardVisibilityState(timeCardScope) }
 
     val playbackActive = rememberPlaybackActive() && parentActive && !editMode
-    androidx.compose.runtime.CompositionLocalProvider(LocalPlaybackActive provides playbackActive) {
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalPlaybackActive provides playbackActive,
+        LocalVideoMuted provides settings.muteVideo,
+        LocalSlideshowInterval provides when (settings.showcaseMode) {
+            SHOWCASE_MODE_SLIDE -> getInterval(settings.slideMode.intervalTimeUnit, settings.slideMode.intervalTime)
+            SHOWCASE_MODE_FADE -> getInterval(settings.fadeMode.intervalTimeUnit, settings.fadeMode.intervalTime)
+            SHOWCASE_MODE_CALENDER -> getInterval(settings.calenderMode.intervalTimeUnit, settings.calenderMode.intervalTime)
+            SHOWCASE_MODE_FRAME_WALL -> settings.frameWallMode.interval * 1000L
+            SHOWCASE_MODE_BENTO -> settings.bentoMode.interval * 1000L
+            else -> getInterval(settings.slideMode.intervalTimeUnit, settings.slideMode.intervalTime)
+        },
+    ) {
     AiPlaybackContext(settings, playbackActive) {
             Surface(Modifier.pointerInput(timeCardVisibility) {
                 awaitPointerEventScope {
