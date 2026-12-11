@@ -22,9 +22,7 @@ ShowcaseApp transforms your devices into digital photo frames. It brings local p
 [<img src="/docs/images/google-play-badge.png" width="323" height="125" />](https://play.google.com/store/apps/details?id=com.alpha.showcase)
 [<img src="/docs/images//github-badge.png" width="323" height="125" />](https://github.com/mrjoechen/ShowcaseApp/releases/latest)
 
-> The iOS version is still on TestFlight.
-
-[<img src="/docs/images/apple_app_store_badge.png" width="323" height="125" />](https://apps.apple.com/us/app/showcase-pix/id6744004121?l=zh-Hans-CN)
+[<img src="/docs/images/apple_app_store_badge.png" width="323" height="125" />](https://apps.apple.com/cn/app/showcase-pix/id6744004121)
 
 ## Preview
 
