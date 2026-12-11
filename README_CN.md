@@ -22,9 +22,8 @@ ShowcaseApp 是一款将设备变成数字相框的应用。它将本地照片�
 [<img src="/docs/images/google-play-badge.png" width="323" height="125" />](https://play.google.com/store/apps/details?id=com.alpha.showcase)
 [<img src="/docs/images//github-badge.png" width="323" height="125" />](https://github.com/mrjoechen/ShowcaseApp/releases/latest)
 
-> iOS 目前在 TestFlight.
 
-[<img src="/docs/images/apple_app_store_badge.png" width="345" height="125" />](https://testflight.apple.com/join/D8va19RR)
+[<img src="/docs/images/apple_app_store_badge.png" width="345" height="125" />](https://apps.apple.com/cn/app/showcase-pix/id6744004121)
 
 ## 预览
 
