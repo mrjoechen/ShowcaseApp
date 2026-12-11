@@ -20,10 +20,8 @@
 ShowcaseApp 是一款将设备变成数字相框的应用。它将本地照片与网络图片源汇集在一起，支持幻灯片、照片墙、瀑布流、焦点图片墙和 Duo Fold 折叠切换等多种展示方式，还可在播放时显示天气、照片 EXIF 信息，以及按需开启的 AI 图片摘要，让照片展示更丰富。
 
 [<img src="/docs/images/google-play-badge.png" width="323" height="125" />](https://play.google.com/store/apps/details?id=com.alpha.showcase)
-[<img src="/docs/images//github-badge.png" width="323" height="125" />](https://github.com/mrjoechen/ShowcaseApp/releases/latest)
-
-
-[<img src="/docs/images/apple_app_store_badge.png" width="345" height="125" />](https://apps.apple.com/cn/app/showcase-pix/id6744004121)
+[<img src="/docs/images/github-badge.png" width="323" height="125" />](https://github.com/mrjoechen/ShowcaseApp/releases/latest)
+[<img src="/docs/images/apple_app_store_badge.png" width="323" height="125" />](https://apps.apple.com/cn/app/showcase-pix/id6744004121)
 
 ## 预览
 
