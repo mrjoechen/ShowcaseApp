@@ -6,7 +6,7 @@ nav: overview
 hero: large
 ctas:
   - label: Download on the App Store
-    url: https://apps.apple.com/app/id6744004121
+    url: https://apps.apple.com/cn/app/showcase-pix/id6744004121
 ---
 
 Showcase Pix turns your iPhone, iPad or Apple TV into a digital photo frame for travel memories, family portraits and everyday moments. Bring together photos from your library and your own servers, choose how they play, and give a spare device a new job on your desk, bedside table or shelf, or put your photos on the biggest screen in the house.
