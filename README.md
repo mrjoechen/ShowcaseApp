@@ -24,7 +24,7 @@ ShowcaseApp transforms your devices into digital photo frames. It brings local p
 
 > The iOS version is still on TestFlight.
 
-[<img src="/docs/images/apple_app_store_badge.png" width="323" height="125" />](https://testflight.apple.com/join/D8va19RR)
+[<img src="/docs/images/apple_app_store_badge.png" width="323" height="125" />](https://apps.apple.com/us/app/showcase-pix/id6744004121?l=zh-Hans-CN)
 
 ## Preview
 
