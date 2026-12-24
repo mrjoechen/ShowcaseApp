@@ -16,6 +16,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -29,6 +30,7 @@ import com.alpha.showcase.common.ui.play.flip.offsetForPage
 import com.alpha.showcase.common.ui.settings.SHOWCASE_MODE_SLIDE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.absoluteValue
 import kotlin.math.min
@@ -57,6 +59,16 @@ fun CubePager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
         }
     }
     val scope = rememberCoroutineScope()
+    PrefetchNextImageEffect(fitSize = fitSize, key = controller) {
+        val page = pagerState.currentPage
+        val current = mediaStates.get(page, controller.item(page), fitSize)
+        val next = if (controller.displaySize > 1) controller.item(page + 1).takeIf { it.isImage() } else null
+        ImagePrefetchWindow(current.data, current.ready, next)
+    }
+
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalSlideshowInterval provides interval
+    ) {
     PagerMediaViewport(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
@@ -68,6 +80,7 @@ fun CubePager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
     ) {
 
         HorizontalPager(
+            beyondViewportPageCount = 1,
             state = pagerState,
             modifier = Modifier
                 .scale(1f, scaleY = scale)
@@ -106,20 +119,25 @@ fun CubePager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
                     onInteraction = { mediaState.interact(overlayConfig, it) },
                     active = page == pagerState.currentPage
                 ){
-                    if (it.isVideo()){
+                    if (it.isVideo() && page == pagerState.currentPage && controller.displaySize > 1) {
                         scope.launch {
                             try {
-                                if (pagerState.canScrollForward) {
-                                    pagerState.animateScrollToPage(
-                                        page = pagerState.currentPage + 1,
-                                        animationSpec = tween(800)
-                                    )
-                                } else {
-                                    pagerState.animateScrollToPage(
-                                        page = 0
-                                    )
+                                if (pagerState.isScrollInProgress) {
+                                    snapshotFlow { pagerState.isScrollInProgress }.first { !it }
                                 }
-                            }catch (e: CancellationException){
+                                if (page == pagerState.currentPage && controller.displaySize > 1) {
+                                    if (pagerState.canScrollForward) {
+                                        pagerState.animateScrollToPage(
+                                            page = pagerState.currentPage + 1,
+                                            animationSpec = tween(800)
+                                        )
+                                    } else {
+                                        pagerState.animateScrollToPage(
+                                            page = 0
+                                        )
+                                    }
+                                }
+                            } catch (e: CancellationException) {
                                 throw e
                             }
                         }
@@ -157,5 +175,6 @@ fun CubePager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
         )
 
         ChangePage(pagerState, showOpButton)
+    }
     }
 }

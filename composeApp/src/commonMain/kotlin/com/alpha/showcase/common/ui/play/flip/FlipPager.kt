@@ -9,8 +9,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import com.alpha.showcase.common.ui.play.rememberPagerImagePlaybackProgress
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
+import com.alpha.showcase.common.ui.play.LocalSlideshowInterval
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import com.alpha.showcase.common.ui.play.rememberInfinitePagerController
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,7 +45,11 @@ fun FlipPager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
     val mediaStates = rememberMediaItemStateStore(fitSize)
     val overlayConfig = MediaOverlayConfig.forStyle(SHOWCASE_MODE_SLIDE)
     var showOpButton by remember { mutableStateOf(false) }
+    val videoAdvanceScope = rememberCoroutineScope()
 
+    CompositionLocalProvider(
+        LocalSlideshowInterval provides interval
+    ) {
     PagerMediaViewport(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
@@ -73,7 +83,19 @@ fun FlipPager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
                 state = mediaState,
                 active = page == pagerState.currentPage,
                 onInteraction = { mediaState.interact(overlayConfig, it) },
-            )
+            ) {
+                if (it.isVideo() && page == pagerState.currentPage && controller.displaySize > 1) {
+                    videoAdvanceScope.launch {
+                        if (pagerState.isScrollInProgress) {
+                            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+                        }
+                        if (page == pagerState.currentPage && controller.displaySize > 1) {
+                            val next = if (pagerState.canScrollForward) pagerState.currentPage + 1 else 0
+                            pagerState.animateScrollToPage(next, animationSpec = tween(1000))
+                        }
+                    }
+                }
+            }
         }
 
         MediaOverlayTransition(
@@ -94,5 +116,6 @@ fun FlipPager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fitSize: B
         )
 
         ChangePage(pagerState, showOpButton)
+    }
     }
 }
