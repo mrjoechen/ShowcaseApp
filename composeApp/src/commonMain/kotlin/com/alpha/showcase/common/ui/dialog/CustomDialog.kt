@@ -28,11 +28,11 @@ import androidx.compose.ui.unit.dp
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import showcaseapp.composeapp.generated.resources.Res
-import showcaseapp.composeapp.generated.resources.cancel
-import showcaseapp.composeapp.generated.resources.confirm
 import showcaseapp.composeapp.generated.resources.feedback
-import showcaseapp.composeapp.generated.resources.thanks_for_your_feed_back
-import showcaseapp.composeapp.generated.resources.email
+import showcaseapp.composeapp.generated.resources.feedback_cancel
+import showcaseapp.composeapp.generated.resources.feedback_message_hint
+import showcaseapp.composeapp.generated.resources.feedback_reply_email
+import showcaseapp.composeapp.generated.resources.feedback_send
 
 
 @Preview
@@ -74,7 +74,7 @@ fun FeedbackDialog(
                         ),
                         value = feedback,
                         enabled = !submitting,
-                        placeholder = { Text(text = stringResource(Res.string.thanks_for_your_feed_back) + " ...") },
+                        placeholder = { Text(text = stringResource(Res.string.feedback_message_hint)) },
                         onValueChange = {
                             feedback = it
                         },
@@ -93,7 +93,7 @@ fun FeedbackDialog(
                         value = email,
                         enabled = !submitting,
                         maxLines = 1,
-                        placeholder = { Text(text = stringResource(Res.string.email)) },
+                        placeholder = { Text(text = stringResource(Res.string.feedback_reply_email)) },
                         onValueChange = {
                             email = it
                         }
@@ -108,7 +108,7 @@ fun FeedbackDialog(
                     onFeedback(feedback, email)
                 }
             ) {
-                Text(text = stringResource(Res.string.confirm))
+                Text(text = stringResource(Res.string.feedback_send))
             }
         },
         dismissButton = {
@@ -118,7 +118,7 @@ fun FeedbackDialog(
                     onDismiss()
                 }
             ) {
-                Text(text = stringResource(Res.string.cancel))
+                Text(text = stringResource(Res.string.feedback_cancel))
             }
         }
     )

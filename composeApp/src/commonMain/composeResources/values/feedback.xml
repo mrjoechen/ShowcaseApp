@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">Feedback</string>
+    <string name="feedback_subject">Subject</string>
+    <string name="feedback_message">Message</string>
+    <string name="feedback_message_hint">Describe an issue or share an idea</string>
+    <string name="feedback_device_info">Device information</string>
+    <string name="feedback_app_version">App version</string>
+    <string name="feedback_os">System</string>
+    <string name="feedback_device_model">Model</string>
+    <string name="feedback_send">Send</string>
+    <string name="feedback_cancel">Cancel</string>
+    <string name="feedback_close">Close</string>
+
+    <string name="feedback_email_subject">[Feedback] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">App: %1$s</string>
+    <string name="feedback_device_details">Platform: %1$s\nOS version: %2$s\nDevice model: %3$s</string>
+    <string name="feedback_email_unavailable">Couldn’t open an email app</string>
+
+    <string name="feedback_reply_email">Email for replies (optional)</string>
+    <string name="feedback_success">Thank you for your feedback!</string>
+    <string name="feedback_error_consent">To send feedback through this form, turn on “Share Usage &amp; Crash Data” in Settings.</string>
+    <string name="feedback_error_message_length">Enter between 1 and 5,000 characters.</string>
+    <string name="feedback_error_email_length">Use an email address with at most 320 characters.</string>
+    <string name="feedback_error_timeout">Sending timed out. Please try again.</string>
+    <string name="feedback_error_generic">Couldn’t send feedback. Please try again later.</string>
+</resources>

@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">Зворотний зв’язок</string>
+    <string name="feedback_subject">Тема</string>
+    <string name="feedback_message">Повідомлення</string>
+    <string name="feedback_message_hint">Опишіть проблему або запропонуйте зміни</string>
+    <string name="feedback_device_info">Відомості про пристрій</string>
+    <string name="feedback_app_version">Версія</string>
+    <string name="feedback_os">Система</string>
+    <string name="feedback_device_model">Модель</string>
+    <string name="feedback_send">Надіслати</string>
+    <string name="feedback_cancel">Скасувати</string>
+    <string name="feedback_close">Закрити</string>
+
+    <string name="feedback_email_subject">[Відгук] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">Застосунок: %1$s</string>
+    <string name="feedback_device_details">Платформа: %1$s\nВерсія ОС: %2$s\nМодель пристрою: %3$s</string>
+    <string name="feedback_email_unavailable">Не вдалося відкрити поштовий застосунок</string>
+
+    <string name="feedback_reply_email">Пошта для відповіді (необов’язково)</string>
+    <string name="feedback_success">Дякуємо за відгук!</string>
+    <string name="feedback_error_consent">Щоб надіслати відгук через цю форму, увімкніть у налаштуваннях передавання даних про використання та збої.</string>
+    <string name="feedback_error_message_length">Введіть від 1 до 5000 символів.</string>
+    <string name="feedback_error_email_length">Адреса електронної пошти має містити не більше ніж 320 символів.</string>
+    <string name="feedback_error_timeout">Час очікування вичерпано. Спробуйте ще раз.</string>
+    <string name="feedback_error_generic">Не вдалося надіслати відгук. Спробуйте пізніше.</string>
+</resources>

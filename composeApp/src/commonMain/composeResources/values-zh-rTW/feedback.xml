@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">意見回饋</string>
+    <string name="feedback_subject">主旨</string>
+    <string name="feedback_message">內文</string>
+    <string name="feedback_message_hint">請描述遇到的問題或提出建議</string>
+    <string name="feedback_device_info">裝置資訊</string>
+    <string name="feedback_app_version">應用程式版本</string>
+    <string name="feedback_os">作業系統</string>
+    <string name="feedback_device_model">裝置型號</string>
+    <string name="feedback_send">傳送</string>
+    <string name="feedback_cancel">取消</string>
+    <string name="feedback_close">關閉</string>
+
+    <string name="feedback_email_subject">【回饋】 %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">應用程式：%1$s</string>
+    <string name="feedback_device_details">平台：%1$s\n系統版本：%2$s\n裝置型號：%3$s</string>
+    <string name="feedback_email_unavailable">無法開啟郵件應用程式</string>
+
+    <string name="feedback_reply_email">接收回覆的電子郵件地址（選填）</string>
+    <string name="feedback_success">感謝您的回饋！</string>
+    <string name="feedback_error_consent">若要透過此表單傳送意見，請在設定中開啟使用狀況與當機資料共享功能。</string>
+    <string name="feedback_error_message_length">請輸入 1 到 5000 個字元。</string>
+    <string name="feedback_error_email_length">電子郵件地址不得超過 320 個字元。</string>
+    <string name="feedback_error_timeout">傳送逾時，請再試一次。</string>
+    <string name="feedback_error_generic">無法傳送意見，請稍後再試。</string>
+</resources>

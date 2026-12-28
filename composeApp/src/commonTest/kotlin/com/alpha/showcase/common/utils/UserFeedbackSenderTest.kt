@@ -1,5 +1,6 @@
 package com.alpha.showcase.common.utils
 
+import com.alpha.showcase.common.ui.settings.feedbackErrorResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +14,12 @@ import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import showcaseapp.composeapp.generated.resources.Res
+import showcaseapp.composeapp.generated.resources.feedback_error_consent
+import showcaseapp.composeapp.generated.resources.feedback_error_email_length
+import showcaseapp.composeapp.generated.resources.feedback_error_generic
+import showcaseapp.composeapp.generated.resources.feedback_error_message_length
+import showcaseapp.composeapp.generated.resources.feedback_error_timeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -38,7 +45,8 @@ class UserFeedbackSenderTest {
 
         val result = sender.send("feedback", "person@example.com")
 
-        assertTrue(result.isFailure)
+        val error = assertIs<UserFeedbackConsentException>(result.exceptionOrNull())
+        assertEquals(Res.string.feedback_error_consent, feedbackErrorResource(error))
         assertFalse(userIdRequested)
         assertFalse(insertCalled)
     }
@@ -82,7 +90,7 @@ class UserFeedbackSenderTest {
     }
 
     @Test
-    fun blankFeedbackIsRejectedBeforeUpload() = runTest {
+    fun invalidLengthsShowFieldSpecificErrorsBeforeUpload() = runTest {
         var insertCalled = false
         val sender = UserFeedbackSender(
             isAnonymousUsageEnabled = { true },
@@ -90,14 +98,19 @@ class UserFeedbackSenderTest {
             insertFeedback = { insertCalled = true },
         )
 
-        val result = sender.send("   ", "")
-
-        assertTrue(result.isFailure)
+        for (message in listOf("   ", "a".repeat(5_001))) {
+            val error = assertIs<UserFeedbackMessageLengthException>(sender.send(message, "").exceptionOrNull())
+            assertEquals(Res.string.feedback_error_message_length, feedbackErrorResource(error))
+        }
+        val error = assertIs<UserFeedbackEmailLengthException>(sender.send("ok", "a".repeat(321)).exceptionOrNull())
+        assertEquals(Res.string.feedback_error_email_length, feedbackErrorResource(error))
         assertFalse(insertCalled)
+        assertTrue(sender.send("a".repeat(5_000), "b".repeat(320)).isSuccess)
+        assertTrue(insertCalled)
     }
 
     @Test
-    fun networkFailureIsReturnedToCaller() = runTest {
+    fun networkFailureIsReturnedToCallerButOnlyGenericErrorIsShown() = runTest {
         val networkFailure = IllegalStateException("network unavailable")
         val sender = UserFeedbackSender(
             isAnonymousUsageEnabled = { true },
@@ -108,6 +121,7 @@ class UserFeedbackSenderTest {
         val result = sender.send("feedback", "")
 
         assertEquals(networkFailure, result.exceptionOrNull())
+        assertEquals(Res.string.feedback_error_generic, feedbackErrorResource(networkFailure))
     }
 
     @Test
@@ -127,7 +141,7 @@ class UserFeedbackSenderTest {
 
         val result = sender.send("feedback", "")
 
-        assertTrue(result.isFailure)
+        assertIs<UserFeedbackConsentException>(result.exceptionOrNull())
         assertFalse(insertCalled)
     }
 
@@ -143,7 +157,8 @@ class UserFeedbackSenderTest {
 
         val result = sender.send("feedback", "")
 
-        assertTrue(result.isFailure)
+        val error = assertIs<IllegalStateException>(result.exceptionOrNull())
+        assertEquals(Res.string.feedback_error_generic, feedbackErrorResource(error))
         assertFalse(uploadCalled)
     }
 
@@ -245,7 +260,8 @@ class UserFeedbackSenderTest {
 
         assertTrue(uploadStarted)
         assertTrue(result.isFailure)
-        assertIs<UserFeedbackTimeoutException>(result.exceptionOrNull())
+        val error = assertIs<UserFeedbackTimeoutException>(result.exceptionOrNull())
+        assertEquals(Res.string.feedback_error_timeout, feedbackErrorResource(error))
         assertTrue(uploadCancelled)
         assertEquals(15_000L, currentTime)
     }

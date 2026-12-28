@@ -25,6 +25,11 @@ import kotlin.concurrent.Volatile
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
+internal class UserFeedbackConsentException : IllegalStateException("Feedback requires usage data consent")
+internal class UserFeedbackMessageLengthException :
+  IllegalArgumentException("Feedback must contain between 1 and 5000 characters")
+internal class UserFeedbackEmailLengthException : IllegalArgumentException("Feedback email is too long")
+
 internal class UserFeedbackSender(
   private val isAnonymousUsageEnabled: () -> Boolean,
   private val getAuthenticatedUserId: () -> String?,
@@ -33,24 +38,16 @@ internal class UserFeedbackSender(
 ) {
   suspend fun send(feedbackContent: String, email: String): Result<Unit> {
     return try {
-      check(isAnonymousUsageEnabled()) {
-        "Enable anonymous usage data to send feedback"
-      }
+      if (!isAnonymousUsageEnabled()) throw UserFeedbackConsentException()
       prepareFeedbackInsert()
-      check(isAnonymousUsageEnabled()) {
-        "Anonymous usage data was disabled before feedback could be uploaded"
-      }
+      if (!isAnonymousUsageEnabled()) throw UserFeedbackConsentException()
       checkNotNull(getAuthenticatedUserId()) {
         "Feedback service is unavailable"
       }
       val normalizedContent = feedbackContent.trim()
-      require(normalizedContent.length in 1..5_000) {
-        "Feedback must contain between 1 and 5000 characters"
-      }
+      if (normalizedContent.length !in 1..5_000) throw UserFeedbackMessageLengthException()
       val normalizedEmail = email.trim().takeIf(String::isNotEmpty)
-      require(normalizedEmail == null || normalizedEmail.length <= 320) {
-        "Feedback email is too long"
-      }
+      if (normalizedEmail != null && normalizedEmail.length > 320) throw UserFeedbackEmailLengthException()
       currentCoroutineContext().ensureActive()
       insertFeedback(
         UserFeedback(
@@ -126,9 +123,7 @@ class Analytics {
       }
     },
     insertFeedback = { feedback ->
-      check(anonymousUsageEnabled) {
-        "Anonymous usage data was disabled before feedback could be uploaded"
-      }
+      if (!anonymousUsageEnabled) throw UserFeedbackConsentException()
       currentCoroutineContext().ensureActive()
       Supabase.insertFeedback(feedback)
     },

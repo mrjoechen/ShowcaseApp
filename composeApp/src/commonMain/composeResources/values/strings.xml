@@ -121,11 +121,6 @@
     <string name="update_version">Version</string>
     <string name="published_at">Published at</string>
     <string name="downloading_update">Downloading update</string>
-    <string name="feedback">Feedback</string>
-    <string name="feedback_email_subject">[Feedback] %1$s %2$s %3$s</string>
-    <string name="feedback_app_details">App: %1$s %2$s (%3$s)</string>
-    <string name="feedback_device_details">Platform: %1$s\nOS version: %2$s\nDevice model: %3$s</string>
-    <string name="feedback_email_unavailable">Couldn’t open an email app</string>
     <string name="thanks">Thanks</string>
     <string name="matrix_size">Matrix Size</string>
     <string name="language">Language</string>
@@ -382,8 +377,6 @@
 
     <string name="select_folder">Select Folder</string>
     <string name="data_under_construct">Data under construction</string>
-    <string name="thanks_for_your_feed_back">Thanks for your feedback</string>
-    <string name="email">E-mail</string>
 
     <string name="auto_play_full_screen">Auto play full screen</string>
 

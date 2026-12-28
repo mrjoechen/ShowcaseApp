@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">Обратная связь</string>
+    <string name="feedback_subject">Тема</string>
+    <string name="feedback_message">Сообщение</string>
+    <string name="feedback_message_hint">Опишите проблему или предложите улучшение</string>
+    <string name="feedback_device_info">Информация об устройстве</string>
+    <string name="feedback_app_version">Версия</string>
+    <string name="feedback_os">Система</string>
+    <string name="feedback_device_model">Модель</string>
+    <string name="feedback_send">Отправить</string>
+    <string name="feedback_cancel">Отмена</string>
+    <string name="feedback_close">Закрыть</string>
+
+    <string name="feedback_email_subject">[Отзыв] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">Приложение: %1$s</string>
+    <string name="feedback_device_details">Платформа: %1$s\nВерсия ОС: %2$s\nМодель устройства: %3$s</string>
+    <string name="feedback_email_unavailable">Не удалось открыть почтовое приложение</string>
+
+    <string name="feedback_reply_email">Почта для ответа (необязательно)</string>
+    <string name="feedback_success">Спасибо за отзыв!</string>
+    <string name="feedback_error_consent">Чтобы отправить отзыв через эту форму, включите в настройках передачу данных об использовании и сбоях.</string>
+    <string name="feedback_error_message_length">Введите от 1 до 5000 символов.</string>
+    <string name="feedback_error_email_length">Адрес электронной почты должен содержать не более 320 символов.</string>
+    <string name="feedback_error_timeout">Время отправки истекло. Попробуйте ещё раз.</string>
+    <string name="feedback_error_generic">Не удалось отправить отзыв. Повторите попытку позже.</string>
+</resources>

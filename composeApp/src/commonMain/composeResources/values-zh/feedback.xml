@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">反馈</string>
+    <string name="feedback_subject">主题</string>
+    <string name="feedback_message">正文</string>
+    <string name="feedback_message_hint">请描述遇到的问题或提出建议</string>
+    <string name="feedback_device_info">设备信息</string>
+    <string name="feedback_app_version">应用版本</string>
+    <string name="feedback_os">操作系统</string>
+    <string name="feedback_device_model">设备型号</string>
+    <string name="feedback_send">发送</string>
+    <string name="feedback_cancel">取消</string>
+    <string name="feedback_close">关闭</string>
+
+    <string name="feedback_email_subject">【反馈】 %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">应用：%1$s</string>
+    <string name="feedback_device_details">平台：%1$s\n系统版本：%2$s\n设备型号：%3$s</string>
+    <string name="feedback_email_unavailable">无法打开邮件应用</string>
+
+    <string name="feedback_reply_email">接收回复的邮箱（选填）</string>
+    <string name="feedback_success">感谢您的反馈！</string>
+    <string name="feedback_error_consent">如需通过此表单提交反馈，请在设置中开启“共享使用与崩溃数据”。</string>
+    <string name="feedback_error_message_length">请输入 1 到 5000 个字符。</string>
+    <string name="feedback_error_email_length">邮箱地址不能超过 320 个字符。</string>
+    <string name="feedback_error_timeout">发送超时，请重试。</string>
+    <string name="feedback_error_generic">反馈发送失败，请稍后重试。</string>
+</resources>

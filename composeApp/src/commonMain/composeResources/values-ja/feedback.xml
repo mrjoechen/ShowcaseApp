@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">フィードバック</string>
+    <string name="feedback_subject">件名</string>
+    <string name="feedback_message">本文</string>
+    <string name="feedback_message_hint">問題の詳細やご提案をお書きください</string>
+    <string name="feedback_device_info">端末情報</string>
+    <string name="feedback_app_version">アプリ</string>
+    <string name="feedback_os">OS</string>
+    <string name="feedback_device_model">機種</string>
+    <string name="feedback_send">送信</string>
+    <string name="feedback_cancel">キャンセル</string>
+    <string name="feedback_close">閉じる</string>
+
+    <string name="feedback_email_subject">【フィードバック】 %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">アプリ：%1$s</string>
+    <string name="feedback_device_details">プラットフォーム：%1$s\nOS バージョン：%2$s\n機種：%3$s</string>
+    <string name="feedback_email_unavailable">メールアプリを開けませんでした</string>
+
+    <string name="feedback_reply_email">返信先メールアドレス（任意）</string>
+    <string name="feedback_success">フィードバックありがとうございます。</string>
+    <string name="feedback_error_consent">このフォームから送信するには、設定で使用状況とクラッシュデータの共有をオンにしてください。</string>
+    <string name="feedback_error_message_length">1～5,000 文字で入力してください。</string>
+    <string name="feedback_error_email_length">メールアドレスは 320 文字以内で入力してください。</string>
+    <string name="feedback_error_timeout">送信がタイムアウトしました。もう一度お試しください。</string>
+    <string name="feedback_error_generic">送信できませんでした。しばらくしてからもう一度お試しください。</string>
+</resources>

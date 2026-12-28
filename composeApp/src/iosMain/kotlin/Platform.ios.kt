@@ -17,11 +17,9 @@ object IOSPlatform : ApplePlatform() {
 
     override val platform: PLATFORM_TYPE = PLATFORM_TYPE.Ios
 
-    override fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) {
-        val url = NSURL.URLWithString(draft.mailtoUri) ?: return onUnavailable()
-        UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>()) { opened ->
-            if (!opened) onUnavailable()
-        }
+    override fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) {
+        val url = NSURL.URLWithString(draft.mailtoUri) ?: return onResult(false)
+        UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>(), completionHandler = onResult)
     }
 
     override fun init() {

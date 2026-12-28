@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">의견 보내기</string>
+    <string name="feedback_subject">제목</string>
+    <string name="feedback_message">본문</string>
+    <string name="feedback_message_hint">문제나 제안 사항을 적어 주세요</string>
+    <string name="feedback_device_info">기기 정보</string>
+    <string name="feedback_app_version">앱 버전</string>
+    <string name="feedback_os">운영체제</string>
+    <string name="feedback_device_model">기기 모델</string>
+    <string name="feedback_send">보내기</string>
+    <string name="feedback_cancel">취소</string>
+    <string name="feedback_close">닫기</string>
+
+    <string name="feedback_email_subject">[피드백] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">앱: %1$s</string>
+    <string name="feedback_device_details">플랫폼: %1$s\n운영체제 버전: %2$s\n기기 모델: %3$s</string>
+    <string name="feedback_email_unavailable">메일 앱을 열 수 없습니다</string>
+
+    <string name="feedback_reply_email">답변을 받을 이메일 주소(선택)</string>
+    <string name="feedback_success">의견을 보내 주셔서 감사합니다!</string>
+    <string name="feedback_error_consent">이 양식으로 의견을 보내려면 설정에서 사용 정보 및 비정상 종료 데이터 공유를 켜세요.</string>
+    <string name="feedback_error_message_length">1자에서 5,000자 사이로 입력해 주세요.</string>
+    <string name="feedback_error_email_length">이메일 주소는 320자 이내로 입력해 주세요.</string>
+    <string name="feedback_error_timeout">전송 시간이 초과되었습니다. 다시 시도해 주세요.</string>
+    <string name="feedback_error_generic">의견을 보낼 수 없습니다. 나중에 다시 시도해 주세요.</string>
+</resources>

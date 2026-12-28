@@ -1,0 +1,26 @@
+<resources>
+    <string name="feedback">Feedback</string>
+    <string name="feedback_subject">Betreff</string>
+    <string name="feedback_message">Nachricht</string>
+    <string name="feedback_message_hint">Problem beschreiben oder Idee teilen</string>
+    <string name="feedback_device_info">Geräteinformationen</string>
+    <string name="feedback_app_version">App-Version</string>
+    <string name="feedback_os">System</string>
+    <string name="feedback_device_model">Modell</string>
+    <string name="feedback_send">Senden</string>
+    <string name="feedback_cancel">Abbrechen</string>
+    <string name="feedback_close">Schließen</string>
+
+    <string name="feedback_email_subject">[Feedback] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">App: %1$s</string>
+    <string name="feedback_device_details">Plattform: %1$s\nBetriebssystemversion: %2$s\nGerätemodell: %3$s</string>
+    <string name="feedback_email_unavailable">E-Mail-App konnte nicht geöffnet werden</string>
+
+    <string name="feedback_reply_email">E-Mail für Rückfragen (optional)</string>
+    <string name="feedback_success">Vielen Dank für Ihr Feedback!</string>
+    <string name="feedback_error_consent">Aktivieren Sie in den Einstellungen die Freigabe von Nutzungs- und Absturzdaten, um dieses Formular zu verwenden.</string>
+    <string name="feedback_error_message_length">Geben Sie 1 bis 5.000 Zeichen ein.</string>
+    <string name="feedback_error_email_length">Die E-Mail-Adresse darf höchstens 320 Zeichen lang sein.</string>
+    <string name="feedback_error_timeout">Zeitüberschreitung beim Senden. Bitte versuchen Sie es erneut.</string>
+    <string name="feedback_error_generic">Ihr Feedback konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.</string>
+</resources>

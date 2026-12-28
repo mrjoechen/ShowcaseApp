@@ -53,6 +53,10 @@ import com.alpha.showcase.common.ui.view.SwitchItem
 import com.alpha.showcase.common.ui.view.rememberMobileHaptic
 import com.alpha.showcase.common.utils.Analytics
 import com.alpha.showcase.common.utils.ToastUtil
+import com.alpha.showcase.common.utils.UserFeedbackConsentException
+import com.alpha.showcase.common.utils.UserFeedbackEmailLengthException
+import com.alpha.showcase.common.utils.UserFeedbackMessageLengthException
+import com.alpha.showcase.common.utils.UserFeedbackTimeoutException
 import com.alpha.showcase.common.versionCode
 import com.alpha.showcase.common.versionName
 import isAndroid
@@ -61,12 +65,19 @@ import isMobile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import showcaseapp.composeapp.generated.resources.Res
 import showcaseapp.composeapp.generated.resources.auto_update
 import showcaseapp.composeapp.generated.resources.check_for_update
 import showcaseapp.composeapp.generated.resources.donate
+import showcaseapp.composeapp.generated.resources.feedback_error_consent
+import showcaseapp.composeapp.generated.resources.feedback_error_email_length
+import showcaseapp.composeapp.generated.resources.feedback_error_generic
+import showcaseapp.composeapp.generated.resources.feedback_error_message_length
+import showcaseapp.composeapp.generated.resources.feedback_error_timeout
+import showcaseapp.composeapp.generated.resources.feedback_success
 import showcaseapp.composeapp.generated.resources.ic_telegram_app
 import showcaseapp.composeapp.generated.resources.loading
 import showcaseapp.composeapp.generated.resources.open_source_license
@@ -129,6 +140,14 @@ data class LibraryDeclaration(
     val url: String,
     val license: String
 )
+
+internal fun feedbackErrorResource(error: Throwable): StringResource = when (error) {
+    is UserFeedbackConsentException -> Res.string.feedback_error_consent
+    is UserFeedbackMessageLengthException -> Res.string.feedback_error_message_length
+    is UserFeedbackEmailLengthException -> Res.string.feedback_error_email_length
+    is UserFeedbackTimeoutException -> Res.string.feedback_error_timeout
+    else -> Res.string.feedback_error_generic
+}
 
 internal suspend fun submitFeedback(
     sendFeedback: suspend () -> Result<Unit>,
@@ -365,11 +384,11 @@ fun AboutView(
                                 Analytics.getInstance().sendUserFeedback(feedback, email)
                             },
                             onSuccess = {
-                                ToastUtil.success("Thank you for your feedback!")
+                                ToastUtil.success(Res.string.feedback_success)
                                 showFeedbackDialog = false
                             },
                             onFailure = { error ->
-                                ToastUtil.error(error.message ?: "Failed to send feedback")
+                                ToastUtil.error(feedbackErrorResource(error))
                             },
                         )
                     }

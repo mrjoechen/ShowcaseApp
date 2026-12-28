@@ -51,8 +51,8 @@ interface Platform {
     val configSyncStore: CloudKeyValueStore? get() = null
     fun openUrl(url: String)
     fun feedbackDeviceInfo(): FeedbackDeviceInfo? = null
-    /** Opens a draft for the user to send, or reports that no email app could open it. */
-    fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) = onUnavailable()
+    /** Reports whether a mail app opened the draft. The user still confirms sending there. */
+    fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) = onResult(false)
     fun getConfigDirectory(): String
     /** Optional starting location for the local-source folder picker. */
     fun directoryPickerInitialDirectory(): DirectoryPickerLocation? = null

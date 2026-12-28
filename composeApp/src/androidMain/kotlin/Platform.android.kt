@@ -77,18 +77,20 @@ object AndroidPlatform : Platform {
         )
     }
 
-    override fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) {
-        val activity = currentActivity ?: return onUnavailable()
+    override fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) {
+        val activity = currentActivity ?: return onResult(false)
         val intent = Intent(Intent.ACTION_SENDTO, draft.mailtoUri.toUri())
             .putExtra(Intent.EXTRA_SUBJECT, draft.subject)
             .putExtra(Intent.EXTRA_TEXT, draft.body)
-        try {
+        val opened = try {
             activity.startActivity(intent)
+            true
         } catch (_: ActivityNotFoundException) {
-            onUnavailable()
+            false
         } catch (_: SecurityException) {
-            onUnavailable()
+            false
         }
+        onResult(opened)
     }
 
     override fun openUrl(url: String) {

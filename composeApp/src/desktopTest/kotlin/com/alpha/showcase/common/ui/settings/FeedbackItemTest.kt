@@ -4,42 +4,53 @@ import EmailDraft
 import FeedbackDeviceInfo
 import PLATFORM_TYPE
 import Platform
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
 import com.alpha.showcase.common.versionCode
 import com.alpha.showcase.common.versionName
 import getPlatform
 import io.ktor.http.decodeURLQueryComponent
 import java.util.Locale
 import kotlinx.coroutines.test.runTest
+import org.jetbrains.compose.resources.ResourceEnvironment
+import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.getSystemResourceEnvironment
-import org.jetbrains.compose.resources.stringResource
-import showcaseapp.composeapp.generated.resources.Res
-import showcaseapp.composeapp.generated.resources.close
-import showcaseapp.composeapp.generated.resources.feedback
+import showcaseapp.composeapp.generated.resources.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
 class FeedbackItemTest {
+    private val appVersion = "Showcase $versionName ($versionCode)"
+
     private class TestPlatform(
         override val platform: PLATFORM_TYPE,
         override val isTelevision: Boolean = false,
-        val emailAvailable: Boolean = true,
+        val deferResult: Boolean = false,
         val info: FeedbackDeviceInfo? = null,
     ) : Platform by getPlatform() {
         val drafts = mutableListOf<EmailDraft>()
         var infoRequests = 0
+        private var pendingResult: ((Boolean) -> Unit)? = null
 
         override fun feedbackDeviceInfo(): FeedbackDeviceInfo? {
             infoRequests++
             return info
         }
 
-        override fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) {
+        override fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) {
+            check(pendingResult == null)
             drafts += draft
-            if (!emailAvailable) onUnavailable()
+            if (deferResult) pendingResult = onResult else onResult(true)
+        }
+
+        fun finishOpeningEmail(success: Boolean) {
+            val callback = checkNotNull(pendingResult)
+            pendingResult = null
+            callback(success)
         }
     }
 
@@ -65,47 +76,98 @@ class FeedbackItemTest {
         PLATFORM_TYPE.Ios, FeedbackDeviceInfo("iPadOS", "18.5", "iPad (iPad14,6)")
     )
 
-    private fun checkMobile(type: PLATFORM_TYPE, info: FeedbackDeviceInfo) = runDesktopComposeUiTest {
-        val mobile = TestPlatform(type, info = info)
-        lateinit var feedback: String
-        setContent {
-            feedback = stringResource(Res.string.feedback)
-            FeedbackItem(mobile) { error("Unexpected feedback form") }
-        }
+    private suspend fun ComposeUiTest.openEditor(mobile: TestPlatform) {
+        setContent { FeedbackItem(mobile) { error("Unexpected feedback form") } }
         waitForIdle()
         assertEquals(0, mobile.infoRequests)
-        onNodeWithText(feedback).performClick()
-        waitForIdle()
-        val draft = mobile.drafts.single()
+        onNodeWithText(getString(Res.string.feedback)).performClick()
+        onNodeWithTag("feedback-message").assertIsFocused().assertTextContains("")
+        onNodeWithTag("feedback-send").assertTextContains(getString(Res.string.feedback_send)).assertIsNotEnabled()
+        onNodeWithText("Confirm sending in your email app.").assertDoesNotExist()
+        onNodeWithText("请在邮件应用中确认发送。").assertDoesNotExist()
         assertEquals(1, mobile.infoRequests)
-        val prefix = if (feedback == "反馈") "【反馈】" else "[Feedback]"
-        assertEquals("$prefix Showcase ${info.platform} $versionName", draft.subject)
-        val (writingArea, footer) = draft.body.split("------------------------\r\n")
-        assertEquals("\r\n".repeat(4), writingArea)
-        val lines = footer.split("\r\n")
-        assertEquals(4, lines.size)
-        assertTrue(lines[0].endsWith("Showcase $versionName ($versionCode)"))
-        assertTrue(lines[1].endsWith(info.platform))
-        assertTrue(lines[2].endsWith(info.osVersion))
-        assertTrue(lines[3].endsWith(info.model))
+        assertTrue(mobile.drafts.isEmpty())
+    }
+
+    private fun checkMobile(type: PLATFORM_TYPE, info: FeedbackDeviceInfo) = runDesktopComposeUiTest {
+        val mobile = TestPlatform(type, info = info)
+        openEditor(mobile)
+        val subject = getString(Res.string.feedback_email_subject, "Showcase", info.platform, versionName)
+        val app = getString(Res.string.feedback_app_details, appVersion)
+        val details = getString(Res.string.feedback_device_details, info.platform, info.osVersion, info.model)
+        val footer = "$app\n$details"
+        onNodeWithText(appVersion).assertIsDisplayed()
+        onNodeWithText("${info.platform} ${info.osVersion}").assertIsDisplayed()
+        onNodeWithText(info.model).assertIsDisplayed()
+        onNodeWithTag("feedback-subject").assertTextContains(subject)
+        val message = onNodeWithTag("feedback-message")
+        message.performTextReplacement("   \n  ")
+        onNodeWithTag("feedback-send").assertIsNotEnabled()
+        message.performTextReplacement("相册 & Photos+?\n#42 = 100%")
+        assertTrue(mobile.drafts.isEmpty())
+        onNodeWithTag("feedback-send").assertIsEnabled().performClick()
+        onNodeWithTag("feedback-message").assertDoesNotExist()
+        val draft = mobile.drafts.single()
+        assertEquals(subject, draft.subject)
+        assertEquals(
+            "相册 & Photos+?\r\n#42 = 100%\r\n\r\n------------------------\r\n" + footer.replace("\n", "\r\n"),
+            draft.body,
+        )
         assertTrue(draft.mailtoUri.startsWith("mailto:support@joechen.space?subject="))
         assertEquals(draft.subject, draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=").decodeURLQueryComponent())
         assertEquals(draft.body, draft.mailtoUri.substringAfter("&body=").decodeURLQueryComponent())
     }
 
-    @Test fun missingEmailAppShowsDismissibleAddress() = runDesktopComposeUiTest {
-        val mobile = TestPlatform(PLATFORM_TYPE.Ios, emailAvailable = false)
-        lateinit var close: String
-        setContent {
-            close = stringResource(Res.string.close)
-            FeedbackItem(mobile) { error("Unexpected feedback form") }
+    @Test fun narrowScreenScrollsToFullModelWithoutHidingSend() =
+        runDesktopComposeUiTest(width = 320, height = 380) {
+            val model = "Super Long Device Model Name With Extra Details (ABC-1234567890-XYZ)"
+            val mobile = TestPlatform(PLATFORM_TYPE.Android, info = FeedbackDeviceInfo("Android", "15", model))
+            openEditor(mobile)
+            onNodeWithTag("feedback-message").performTextReplacement("Test")
+            val layouts = mutableListOf<TextLayoutResult>()
+            onNodeWithText(model, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertTrue(layout.lineCount > 1 && !layout.hasVisualOverflow)
+            assertEquals(model.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+            onNodeWithTag("feedback-send").assertIsDisplayed().assertIsEnabled().performClick()
+            assertTrue(mobile.drafts.single().body.endsWith(model))
         }
-        onNode(hasClickAction()).performClick()
-        waitForIdle()
-        assertTrue(mobile.drafts.single().subject.endsWith(" Showcase iOS $versionName"))
+
+    @Test fun cancelClosesEditorWithoutOpeningEmail() = runDesktopComposeUiTest {
+        val mobile = TestPlatform(PLATFORM_TYPE.Android)
+        openEditor(mobile)
+        onNodeWithText(appVersion).assertIsDisplayed()
+        onNodeWithTag("feedback-message").performTextReplacement("Not ready")
+        onNodeWithText(getString(Res.string.feedback_cancel)).performClick()
+        onNodeWithTag("feedback-message").assertDoesNotExist()
+        assertTrue(mobile.drafts.isEmpty())
+    }
+
+    @Test fun pendingLaunchBlocksDuplicatesAndFailureKeepsEditsForRetry() = runDesktopComposeUiTest {
+        val mobile = TestPlatform(PLATFORM_TYPE.Ios, deferResult = true)
+        openEditor(mobile)
+        val subject = "自定义主题 &body=test + ?"
+        val message = "Line 1\n第二行 + #"
+        onNodeWithTag("feedback-subject").performTextReplacement(subject)
+        onNodeWithTag("feedback-message").performTextReplacement(message)
+        val send = onNodeWithTag("feedback-send")
+        send.assertIsEnabled().performClick()
+        send.assertIsNotEnabled().performClick()
+        val draft = mobile.drafts.single()
+        assertEquals(subject, draft.subject)
+        assertEquals(subject, draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=").decodeURLQueryComponent())
+        assertTrue(draft.body.startsWith("Line 1\r\n第二行 + #\r\n\r\n------------------------\r\n"))
+        runOnIdle { mobile.finishOpeningEmail(false) }
         onNodeWithText("support@joechen.space").assertIsDisplayed()
-        onNodeWithText(close).performClick()
+        onNodeWithText(getString(Res.string.feedback_close)).performClick()
         onNodeWithText("support@joechen.space").assertDoesNotExist()
+        onNodeWithTag("feedback-subject").assertTextContains(subject)
+        onNodeWithTag("feedback-message").assertTextContains(message)
+        send.assertIsEnabled().performClick()
+        runOnIdle { mobile.finishOpeningEmail(true) }
+        onNodeWithTag("feedback-message").assertDoesNotExist()
+        assertEquals(listOf(draft, draft), mobile.drafts)
     }
 
     @Test fun desktopAndWebKeepTheForm() = runDesktopComposeUiTest {
@@ -118,25 +180,56 @@ class FeedbackItemTest {
         assertTrue(desktop.drafts.isEmpty())
     }
 
-    @Test fun localizedDraftKeepsWritingSpaceEvenWithoutDeviceDetails() = runTest {
+    private fun environmentFor(locale: Locale): ResourceEnvironment = synchronized(Locale::class.java) {
+        val original = Locale.getDefault()
+        try {
+            Locale.setDefault(locale)
+            getSystemResourceEnvironment()
+        } finally {
+            Locale.setDefault(original)
+        }
+    }
+
+    @Test fun feedbackControlsAndEmailUseTheSameLocale() = runTest {
+        val mobile = TestPlatform(PLATFORM_TYPE.Android, info = FeedbackDeviceInfo("Android", "15", "Pixel 9"))
+        val translations = listOf(
+            Triple("en-US", "[Feedback]", "Send"),
+            Triple("zh-CN", "【反馈】", "发送"),
+            Triple("zh-TW", "【回饋】", "傳送"),
+            Triple("de-DE", "[Feedback]", "Senden"),
+            Triple("ja-JP", "【フィードバック】", "送信"),
+            Triple("ko-KR", "[피드백]", "보내기"),
+            Triple("ru-RU", "[Отзыв]", "Отправить"),
+            Triple("uk-UA", "[Відгук]", "Надіслати"),
+            Triple("fr-FR", "[Feedback]", "Send"),
+        )
+        for ((tag, prefix, send) in translations) {
+            val environment = environmentFor(Locale.forLanguageTag(tag))
+            val template = mobile.feedbackTemplate(environment)
+            assertEquals(send, getString(environment, Res.string.feedback_send), tag)
+            assertEquals("$prefix Showcase Android $versionName", template.subject, tag)
+            val footer = template.emailFooter.lines()
+            assertEquals(4, footer.size, tag)
+            listOf(appVersion, "Android", "15", "Pixel 9").forEachIndexed { index, value ->
+                assertTrue(footer[index].endsWith(value), "$tag: ${footer[index]}")
+            }
+            val modelLabel = getString(environment, Res.string.feedback_device_model)
+            assertTrue(footer.last().contains(modelLabel, ignoreCase = true), "$tag: ${footer.last()}")
+        }
+    }
+
+    @Test fun localizedDraftNormalizesLineEndingsEvenWithoutDeviceDetails() = runTest {
         val mobile = TestPlatform(PLATFORM_TYPE.Android)
         for ((locale, prefix) in listOf(Locale.SIMPLIFIED_CHINESE to "【反馈】", Locale.US to "[Feedback]")) {
-            val environment = synchronized(Locale::class.java) {
-                val original = Locale.getDefault()
-                try {
-                    Locale.setDefault(locale)
-                    getSystemResourceEnvironment()
-                } finally {
-                    Locale.setDefault(original)
-                }
-            }
-            val draft = mobile.feedbackDraft(environment)
+            val template = mobile.feedbackTemplate(environmentFor(locale))
+            val draft = template.draft("A\nB\r\nC\rD")
             assertEquals("$prefix Showcase Android $versionName", draft.subject)
             val encodedSubject = draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=")
             assertEquals(draft.subject, encodedSubject.decodeURLQueryComponent())
             val appLabel = if (locale == Locale.SIMPLIFIED_CHINESE) "应用：" else "App: "
+            assertEquals("$appLabel$appVersion", template.emailFooter)
             assertEquals(
-                "\r\n\r\n\r\n\r\n------------------------\r\n${appLabel}Showcase $versionName ($versionCode)",
+                "A\r\nB\r\nC\r\nD\r\n\r\n------------------------\r\n${template.emailFooter}",
                 draft.mailtoUri.substringAfter("&body=").decodeURLQueryComponent(),
             )
         }
