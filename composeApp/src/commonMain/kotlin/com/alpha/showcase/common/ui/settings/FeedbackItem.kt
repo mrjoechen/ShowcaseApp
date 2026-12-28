@@ -29,6 +29,7 @@ import showcaseapp.composeapp.generated.resources.Res
 import showcaseapp.composeapp.generated.resources.app_name
 import showcaseapp.composeapp.generated.resources.close
 import showcaseapp.composeapp.generated.resources.feedback
+import showcaseapp.composeapp.generated.resources.feedback_app_details
 import showcaseapp.composeapp.generated.resources.feedback_device_details
 import showcaseapp.composeapp.generated.resources.feedback_email_subject
 import showcaseapp.composeapp.generated.resources.feedback_email_unavailable
@@ -46,15 +47,16 @@ internal suspend fun Platform.feedbackDraft(environment: ResourceEnvironment): E
     val appName = getString(environment, Res.string.app_name)
     val device = feedbackDeviceInfo()
     val platformName = device?.platform?.takeIf { it.isNotBlank() } ?: platform.platformName
-    val app = "$appName $versionName ($versionCode)"
+    val app = getString(environment, Res.string.feedback_app_details, appName, versionName, versionCode)
     val details = device?.let {
         getString(environment, Res.string.feedback_device_details, it.platform, it.osVersion, it.model)
     }
-    val footer = listOfNotNull(app, details).joinToString("\n").replace("\n", "\r\n")
+    val footer = listOfNotNull("------------------------", app, details)
+        .joinToString("\n").replace("\n", "\r\n")
     return EmailDraft(
         recipient = supportEmail,
         subject = getString(environment, Res.string.feedback_email_subject, appName, platformName, versionName),
-        body = "\r\n\r\n$footer",
+        body = "\r\n".repeat(4) + footer,
     )
 }
 

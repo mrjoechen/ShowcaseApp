@@ -80,12 +80,14 @@ class FeedbackItemTest {
         assertEquals(1, mobile.infoRequests)
         val prefix = if (feedback == "反馈") "【反馈】" else "[Feedback]"
         assertEquals("$prefix Showcase ${info.platform} $versionName", draft.subject)
-        val lines = draft.body.split("\r\n")
-        assertEquals(listOf("", "", "Showcase $versionName ($versionCode)"), lines.take(3))
-        assertEquals(6, lines.size)
-        assertTrue(lines[3].endsWith(info.platform))
-        assertTrue(lines[4].endsWith(info.osVersion))
-        assertTrue(lines[5].endsWith(info.model))
+        val (writingArea, footer) = draft.body.split("------------------------\r\n")
+        assertEquals("\r\n".repeat(4), writingArea)
+        val lines = footer.split("\r\n")
+        assertEquals(4, lines.size)
+        assertTrue(lines[0].endsWith("Showcase $versionName ($versionCode)"))
+        assertTrue(lines[1].endsWith(info.platform))
+        assertTrue(lines[2].endsWith(info.osVersion))
+        assertTrue(lines[3].endsWith(info.model))
         assertTrue(draft.mailtoUri.startsWith("mailto:support@joechen.space?subject="))
         assertEquals(draft.subject, draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=").decodeURLQueryComponent())
         assertEquals(draft.body, draft.mailtoUri.substringAfter("&body=").decodeURLQueryComponent())
@@ -116,7 +118,7 @@ class FeedbackItemTest {
         assertTrue(desktop.drafts.isEmpty())
     }
 
-    @Test fun localizedSubjectSurvivesMailtoEncoding() = runTest {
+    @Test fun localizedDraftKeepsWritingSpaceEvenWithoutDeviceDetails() = runTest {
         val mobile = TestPlatform(PLATFORM_TYPE.Android)
         for ((locale, prefix) in listOf(Locale.SIMPLIFIED_CHINESE to "【反馈】", Locale.US to "[Feedback]")) {
             val environment = synchronized(Locale::class.java) {
@@ -132,6 +134,11 @@ class FeedbackItemTest {
             assertEquals("$prefix Showcase Android $versionName", draft.subject)
             val encodedSubject = draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=")
             assertEquals(draft.subject, encodedSubject.decodeURLQueryComponent())
+            val appLabel = if (locale == Locale.SIMPLIFIED_CHINESE) "应用：" else "App: "
+            assertEquals(
+                "\r\n\r\n\r\n\r\n------------------------\r\n${appLabel}Showcase $versionName ($versionCode)",
+                draft.mailtoUri.substringAfter("&body=").decodeURLQueryComponent(),
+            )
         }
     }
 

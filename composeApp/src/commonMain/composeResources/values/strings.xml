@@ -123,6 +123,7 @@
     <string name="downloading_update">Downloading update</string>
     <string name="feedback">Feedback</string>
     <string name="feedback_email_subject">[Feedback] %1$s %2$s %3$s</string>
+    <string name="feedback_app_details">App: %1$s %2$s (%3$s)</string>
     <string name="feedback_device_details">Platform: %1$s\nOS version: %2$s\nDevice model: %3$s</string>
     <string name="feedback_email_unavailable">Couldn’t open an email app</string>
     <string name="thanks">Thanks</string>

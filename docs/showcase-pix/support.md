@@ -10,7 +10,9 @@ hero_title: Support
 
 Email **[support@joechen.space](mailto:support@joechen.space)**. To help us look into a problem, please include your device model, operating system version, and app version.
 
-On iPhone or iPad, tap **Settings > About > Feedback** to open a draft addressed to us. The subject starts with `[Feedback]`, followed by the app name, platform, and app version. The message also lists the build number, operating system version, and device model. You can edit or remove these details before sending.
+On iPhone or iPad, tap **Settings > About > Feedback** to open a draft addressed to us. The subject starts with `[Feedback]`, followed by the app name, platform, and app version.
+
+Write your feedback in the space above the divider. The app and device details below it include the build number, operating system version, and device model. You can edit or remove these details before sending.
 
 On Apple TV, the same row shows the address so you can email us from another device. Email works even when **Share Usage & Crash Data** is off.
 
