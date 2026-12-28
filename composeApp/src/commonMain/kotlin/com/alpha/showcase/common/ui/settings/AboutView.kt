@@ -19,7 +19,6 @@ import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.ArrowCircleUp
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.Feedback
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.PrivacyTip
@@ -68,7 +67,6 @@ import showcaseapp.composeapp.generated.resources.Res
 import showcaseapp.composeapp.generated.resources.auto_update
 import showcaseapp.composeapp.generated.resources.check_for_update
 import showcaseapp.composeapp.generated.resources.donate
-import showcaseapp.composeapp.generated.resources.feedback
 import showcaseapp.composeapp.generated.resources.ic_telegram_app
 import showcaseapp.composeapp.generated.resources.loading
 import showcaseapp.composeapp.generated.resources.open_source_license
@@ -247,14 +245,7 @@ fun AboutView(
             )
         }
 
-        IconItem(
-            Icons.Outlined.Feedback,
-            desc = stringResource(Res.string.feedback),
-            onClick = {
-//                openUrl(telegramChannelUrl)
-                showFeedbackDialog = !showFeedbackDialog
-            }
-        )
+        FeedbackItem { showFeedbackDialog = true }
 
 //        SentryTestItem(onClick = { showSentryTestDialog = true })
 

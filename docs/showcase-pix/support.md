@@ -8,9 +8,11 @@ hero_title: Support
 
 ## Contact us
 
-Email **[mrjctech@gmail.com](mailto:mrjctech@gmail.com)**. To help us look into a problem, please include your device model, your iOS, iPadOS or tvOS version, and the app version shown in **Settings > About**.
+Email **[support@joechen.space](mailto:support@joechen.space)**. To help us look into a problem, please include your device model, operating system version, and app version.
 
-You can also send feedback from **Settings > About > Feedback** in the app. The in-app form is available while **Share Usage & Crash Data** is on; email works either way.
+On iPhone or iPad, tap **Settings > About > Feedback** to open a draft addressed to us. The subject starts with `[Feedback]`, followed by the app name, platform, and app version. The message also lists the build number, operating system version, and device model. You can edit or remove these details before sending.
+
+On Apple TV, the same row shows the address so you can email us from another device. Email works even when **Share Usage & Crash Data** is off.
 
 Please do not send passwords, API keys, or private server addresses.
 

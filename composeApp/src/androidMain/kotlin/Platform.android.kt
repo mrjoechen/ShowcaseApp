@@ -1,8 +1,10 @@
 import android.Manifest
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.database.Cursor
 import android.graphics.Point
 import android.hardware.display.DisplayManager
@@ -49,6 +51,11 @@ var currentActivity: androidx.activity.ComponentActivity? = null
 object AndroidPlatform : Platform {
     override val platform: PLATFORM_TYPE = PLATFORM_TYPE.Android
     override val name: String = "${platform.platformName} ${Build.VERSION.SDK_INT}"
+    override val isTelevision: Boolean
+        get() = (AndroidApp.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+            Configuration.UI_MODE_TYPE_TELEVISION ||
+            AndroidApp.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+
     override fun galleryPickerExtensions() = listOf("jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "bmp", "tif", "tiff")
     override suspend fun preparePhotoLocationAccess() =
         com.alpha.showcase.common.requestPhotoLocationAccess()
@@ -57,6 +64,32 @@ object AndroidPlatform : Platform {
         // stack. Start at a root URI so the picker loads the location explicitly.
         DocumentsContract.buildRootUri("com.android.externalstorage.documents", "primary").toString()
     )
+
+    override fun feedbackDeviceInfo(): FeedbackDeviceInfo {
+        val manufacturer = Build.MANUFACTURER
+        val model = if (manufacturer.equals(Build.UNKNOWN, ignoreCase = true) ||
+            Build.MODEL.startsWith(manufacturer, ignoreCase = true)
+        ) Build.MODEL else "$manufacturer ${Build.MODEL}"
+        return FeedbackDeviceInfo(
+            platform = PLATFORM_ANDROID,
+            osVersion = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+            model = model,
+        )
+    }
+
+    override fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) {
+        val activity = currentActivity ?: return onUnavailable()
+        val intent = Intent(Intent.ACTION_SENDTO, draft.mailtoUri.toUri())
+            .putExtra(Intent.EXTRA_SUBJECT, draft.subject)
+            .putExtra(Intent.EXTRA_TEXT, draft.body)
+        try {
+            activity.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            onUnavailable()
+        } catch (_: SecurityException) {
+            onUnavailable()
+        }
+    }
 
     override fun openUrl(url: String) {
         val uri = url.toUri()

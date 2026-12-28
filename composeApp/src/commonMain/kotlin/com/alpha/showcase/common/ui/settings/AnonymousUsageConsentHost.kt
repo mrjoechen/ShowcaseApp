@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import com.alpha.showcase.common.ui.dialog.ConsentDialog
 import com.alpha.showcase.common.ui.vm.UiState
 import com.alpha.showcase.common.utils.Log
+import getPlatform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
@@ -38,10 +39,15 @@ internal fun AnonymousUsageConsentHost(enabled: Boolean = true) {
             }
         }
     }
+    val message = stringResource(Res.string.usage_consent_message)
     ConsentDialog(
         icon = Icons.Outlined.Analytics,
         title = stringResource(Res.string.usage_consent_title),
-        message = stringResource(Res.string.usage_consent_message),
+        message = if (getPlatform().feedbackMode == FeedbackMode.InAppForm) {
+            message + "\n\n" + stringResource(Res.string.usage_consent_feedback_form)
+        } else {
+            message
+        },
         agreeLabel = stringResource(Res.string.usage_consent_allow),
         declineLabel = stringResource(Res.string.usage_consent_deny),
         onAgree = { answer(true) },

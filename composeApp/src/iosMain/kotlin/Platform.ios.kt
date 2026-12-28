@@ -11,10 +11,18 @@ import io.github.vinceglb.filekit.name
 import io.github.vinceglb.filekit.path
 import io.github.vinceglb.filekit.size
 import platform.Foundation.NSURL
+import platform.UIKit.UIApplication
 
 object IOSPlatform : ApplePlatform() {
 
     override val platform: PLATFORM_TYPE = PLATFORM_TYPE.Ios
+
+    override fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) {
+        val url = NSURL.URLWithString(draft.mailtoUri) ?: return onUnavailable()
+        UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>()) { opened ->
+            if (!opened) onUnavailable()
+        }
+    }
 
     override fun init() {
         Once.initialise()

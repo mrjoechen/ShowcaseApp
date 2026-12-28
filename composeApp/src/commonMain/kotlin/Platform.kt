@@ -4,9 +4,18 @@ import com.alpha.showcase.common.networkfile.model.LocalFile
 import com.alpha.showcase.common.sync.CloudKeyValueStore
 import com.alpha.showcase.common.update.UpdateInstallProgress
 import com.alpha.showcase.common.utils.Device
+import io.ktor.http.encodeURLParameter
 import okio.Path.Companion.toPath
 
 data class DirectoryPickerLocation(val path: String)
+
+/** Only the device details that belong in a user-editable email. */
+data class FeedbackDeviceInfo(val platform: String, val osVersion: String, val model: String)
+
+data class EmailDraft(val recipient: String, val subject: String, val body: String) {
+    val mailtoUri: String
+        get() = "mailto:$recipient?subject=${subject.encodeURLParameter()}&body=${body.encodeURLParameter()}"
+}
 
 interface Platform {
     val platform: PLATFORM_TYPE
@@ -15,6 +24,7 @@ interface Platform {
 
     /** Focus-driven input (TV remote) instead of touch/pointer; enables focus styling and D-pad helpers. */
     val usesRemoteNavigation: Boolean get() = false
+    val isTelevision: Boolean get() = platform == PLATFORM_TYPE.Tvos
     /** The system share sheet / clipboard image share is available. */
     val supportsSharing: Boolean get() = true
     /** Images can be saved to the user's photo library or a user-chosen file. */
@@ -40,6 +50,9 @@ interface Platform {
     /** Account-scoped key-value store used to sync configuration across the user's devices. */
     val configSyncStore: CloudKeyValueStore? get() = null
     fun openUrl(url: String)
+    fun feedbackDeviceInfo(): FeedbackDeviceInfo? = null
+    /** Opens a draft for the user to send, or reports that no email app could open it. */
+    fun composeEmail(draft: EmailDraft, onUnavailable: () -> Unit) = onUnavailable()
     fun getConfigDirectory(): String
     /** Optional starting location for the local-source folder picker. */
     fun directoryPickerInitialDirectory(): DirectoryPickerLocation? = null

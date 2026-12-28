@@ -60,14 +60,26 @@ abstract class ApplePlatform : Platform {
     override val configSyncStore: CloudKeyValueStore? get() = appleConfigSyncStore
 
     @OptIn(ExperimentalForeignApi::class)
-    override fun getDevice(): Device = memScoped {
+    private fun machineIdentifier(): String = memScoped {
         val systemInfo = alloc<utsname>()
-        uname(systemInfo.ptr)
-        val machineIdentifier = systemInfo.machine.toKString()
-        Device(
+        if (uname(systemInfo.ptr) == 0) systemInfo.machine.toKString() else ""
+    }
+
+    override fun feedbackDeviceInfo(): FeedbackDeviceInfo {
+        val device = UIDevice.currentDevice
+        val identifier = machineIdentifier()
+        return FeedbackDeviceInfo(
+            platform = device.systemName,
+            osVersion = device.systemVersion,
+            model = if (identifier.isBlank()) device.model else "${device.model} ($identifier)",
+        )
+    }
+
+    override fun getDevice(): Device {
+        return Device(
             name = UIDevice.currentDevice.name,
             model = UIDevice.currentDevice.model,
-            oemName = machineIdentifier,
+            oemName = machineIdentifier(),
             osName = UIDevice.currentDevice.systemName,
             osVersion = UIDevice.currentDevice.systemVersion,
             locale = NSLocale.currentLocale.localeIdentifier,
