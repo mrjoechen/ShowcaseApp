@@ -1,6 +1,7 @@
 package com.alpha.showcase.common.ui.settings
 
 import EmailDraft
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
@@ -135,27 +136,25 @@ internal fun FeedbackEmailDialog(
 
 @Composable
 private fun FeedbackDeviceDetails(template: FeedbackEmailTemplate) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    Column(
+        modifier = Modifier.fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.Outlined.Devices,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(stringResource(Res.string.feedback_device_info), style = MaterialTheme.typography.labelLarge)
-            }
-            Spacer(Modifier.height(8.dp))
-            DeviceDetailRows(template)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Devices,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(stringResource(Res.string.feedback_device_info), style = MaterialTheme.typography.labelLarge)
         }
+        Spacer(Modifier.height(8.dp))
+        DeviceDetailRows(template)
     }
 }
 
