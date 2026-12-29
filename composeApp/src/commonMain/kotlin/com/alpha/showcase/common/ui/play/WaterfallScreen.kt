@@ -89,6 +89,21 @@ fun WaterfallScreen(
         .fillMaxSize()
         .nestedScroll(userScrollConnection)
 
+    LaunchedEffect(pagingItems) {
+        pagingItems.observeGridAnchor(
+            index = { staggeredGridState.firstVisibleItemIndex },
+            interactionVersion = { autoScrollPauseState.userScrollVersion },
+        ) { index ->
+            // A visible tile is already anchored by Compose's key lookup. Applying
+            // a second offset for it before remeasure would scroll twice.
+            val visible = staggeredGridState.layoutInfo.visibleItemsInfo
+            val first = visible.firstOrNull { it.index == staggeredGridState.firstVisibleItemIndex }
+            if (first?.key != pagingItems.gridKey(index) || visible.none { it.index == index }) {
+                staggeredGridState.requestScrollToItem(index, staggeredGridState.firstVisibleItemScrollOffset)
+            }
+        }
+    }
+
     LaunchedEffect(speedLevel, parentActive, orientation, pagingItems) {
         if (!parentActive) return@LaunchedEffect
 
@@ -141,7 +156,7 @@ fun WaterfallScreen(
         ) {
             items(
                 count = pagingItems.size,
-                key = { index -> index }
+                key = pagingItems::gridKey
             ) { index ->
                 WaterfallTile(
                     data = pagingItems[index],
@@ -164,7 +179,7 @@ fun WaterfallScreen(
         ) {
             items(
                 count = pagingItems.size,
-                key = { index -> index }
+                key = pagingItems::gridKey
             ) { index ->
                 WaterfallTile(
                     data = pagingItems[index],

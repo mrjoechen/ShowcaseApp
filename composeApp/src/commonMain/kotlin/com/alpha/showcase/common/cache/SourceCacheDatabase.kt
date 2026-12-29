@@ -8,6 +8,8 @@ import androidx.room3.RoomDatabaseConstructor
 import androidx.room3.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.async.executeSQL
+import androidx.sqlite.async.prepare
+import androidx.sqlite.async.step
 import com.alpha.showcase.common.cache.dao.CacheMetadataDao
 import com.alpha.showcase.common.cache.dao.CachedItemDao
 import com.alpha.showcase.common.cache.dao.GallerySourceMediaDao
@@ -16,6 +18,7 @@ import com.alpha.showcase.common.cache.entity.CachedItem
 import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_IMAGE
 import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_VIDEO
 import com.alpha.showcase.common.cache.entity.GallerySourceMedia
+import com.alpha.showcase.common.cache.entity.cachedShuffleKey
 import com.alpha.showcase.common.utils.IMAGE_EXT_SUPPORT
 import com.alpha.showcase.common.utils.VIDEO_EXT_SUPPORT
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +29,7 @@ import kotlinx.coroutines.Dispatchers
         CacheMetadata::class,
         GallerySourceMedia::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
@@ -241,6 +244,36 @@ private val sourceCacheMigration5To6 = object : Migration(5, 6) {
     }
 }
 
+private val sourceCacheMigration6To7 = object : Migration(6, 7) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL("ALTER TABLE cached_items ADD COLUMN shuffle_key INTEGER NOT NULL DEFAULT 0")
+        // Bound memory on large libraries. SQLite's web worker returns a whole result
+        // set per statement, so batch both reads and writes across the worker boundary.
+        var lastId = 0L
+        while (true) {
+            val values = StringBuilder()
+            connection.prepare("SELECT id, path FROM cached_items WHERE id > ? ORDER BY id LIMIT 256").use { rows ->
+                rows.bindLong(1, lastId)
+                while (rows.step()) {
+                    lastId = rows.getLong(0)
+                    val key = cachedShuffleKey(rows.getText(1))
+                    // Only integer ids and keys enter the SQL, never the path itself.
+                    if (values.isNotEmpty()) values.append(',')
+                    values.append("($lastId,$key)")
+                }
+            }
+            if (values.isEmpty()) break
+            connection.executeSQL(
+                """
+                WITH batch(row_id, value) AS (VALUES $values)
+                UPDATE cached_items SET shuffle_key = batch.value
+                FROM batch WHERE cached_items.id = batch.row_id
+                """.trimIndent()
+            )
+        }
+    }
+}
+
 private fun buildUpdateMediaKindSql(
     mediaKind: Int,
     mimePrefix: String,
@@ -267,6 +300,7 @@ internal val sourceCacheMigrations: Array<Migration> = arrayOf(
     sourceCacheMigration3To4,
     sourceCacheMigration4To5,
     sourceCacheMigration5To6,
+    sourceCacheMigration6To7,
 )
 
 internal object SourceCacheDatabaseProvider {

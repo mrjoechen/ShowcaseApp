@@ -10,6 +10,7 @@ import com.alpha.showcase.common.utils.IMAGE_EXT_SUPPORT
 import com.alpha.showcase.common.utils.VIDEO_EXT_SUPPORT
 import com.alpha.showcase.common.utils.getExtension
 import kotlinx.serialization.Serializable
+import okio.ByteString.Companion.encodeUtf8
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
@@ -98,8 +99,20 @@ data class CachedItem(
 
     /** 同步版本号，用于增量同步时标记当前批次 */
     @ColumnInfo(name = "sync_version", defaultValue = "0")
-    val syncVersion: Long = 0
+    val syncVersion: Long = 0,
+
+    /** Stable across syncs, so inserting a row never reshuffles existing paths. */
+    @ColumnInfo(name = "shuffle_key", defaultValue = "0")
+    val shuffleKey: Int = cachedShuffleKey(path),
 )
+
+/** Shared by fresh inserts and the v6 migration. SQLite breaks the rare tie by path. */
+internal fun cachedShuffleKey(path: String): Int {
+    val digest = path.encodeUtf8().sha256()
+    var key = 0
+    for (i in 0..3) key = (key shl 8) or (digest[i].toInt() and 0xff)
+    return key and Int.MAX_VALUE
+}
 
 internal const val CACHED_ITEM_MEDIA_KIND_OTHER = 0
 internal const val CACHED_ITEM_MEDIA_KIND_IMAGE = 1

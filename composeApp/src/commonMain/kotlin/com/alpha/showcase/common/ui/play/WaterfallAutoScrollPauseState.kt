@@ -6,8 +6,11 @@ internal class WaterfallAutoScrollPauseState(
     private val pauseDurationMillis: Long = USER_SCROLL_PAUSE_MILLIS
 ) {
     private var lastUserScrollMillis: Long? = null
+    var userScrollVersion = 0
+        private set
 
     fun onUserScroll(nowMillis: Long) {
+        userScrollVersion++
         lastUserScrollMillis = nowMillis
     }
 

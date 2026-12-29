@@ -20,6 +20,8 @@ import com.hierynomus.smbj.server.ServerList
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.TreeConnect
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -29,6 +31,57 @@ import kotlinx.coroutines.*
 
 /** Real SMBJ shares/files/streams; only authentication and wire replies are scripted. */
 class SmbNetworkImageLoadingTest {
+    @Test fun failedShareDisconnectStillReleasesTransportAfterListing() = runBlocking {
+        Fixture {
+            failDisconnect = true
+            directoryReplies = listOf(SMB2QueryDirectoryResponse().apply {
+                header.statusCode = NtStatus.STATUS_NO_MORE_FILES.value
+            }).iterator()
+        }.use { fixture ->
+            val repo = NativeSmbSourceRepo(fixture.clientFactory)
+            val source = Smb(host = "test-smb", user = "guest", passwd = "", name = "test", path = "/photos")
+            assertEquals(0L, repo.streamItems(source, recursive = true) {}.getOrThrow())
+            assertFalse(fixture.connections.single().isConnected)
+        }
+    }
+
+    @Test fun deniedChildListingFailsEvenAfterACompletedBatch() = runBlocking {
+        Fixture {
+            directoryReplies = listOf(
+                directoryPage("photo.jpg", FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                directoryPage("child", FileAttributes.FILE_ATTRIBUTE_DIRECTORY),
+                SMB2QueryDirectoryResponse().apply { header.statusCode = NtStatus.STATUS_NO_MORE_FILES.value },
+            ).iterator()
+        }.use { fixture ->
+            val repo = NativeSmbSourceRepo(fixture.clientFactory)
+            val source = Smb(host = "test-smb", user = "guest", passwd = "", name = "test", path = "/photos")
+            val emitted = mutableListOf<String>()
+            val result = repo.streamItems(source, recursive = true, batchSize = 1) { batch ->
+                emitted += batch.single().fileName
+                fixture.connections.single().beforeOpen = {
+                    throw SMBApiException(NtStatus.STATUS_ACCESS_DENIED.value,
+                        SMB2MessageCommandCode.SMB2_CREATE, "Access denied", null)
+                }
+            }
+            assertEquals(listOf("photo.jpg"), emitted)
+            assertEquals(NtStatus.STATUS_ACCESS_DENIED.value, assertIs<SMBApiException>(result.exceptionOrNull()).statusCode)
+            assertFalse(fixture.connections.single().isConnected)
+        }
+    }
+
+    private fun directoryPage(name: String, attributes: FileAttributes) = object : SMB2QueryDirectoryResponse() {
+        // FILE_ID_BOTH_DIR_INFORMATION with one entry per response.
+        override fun getOutputBuffer(): ByteArray {
+            val bytes = name.toByteArray(Charsets.UTF_16LE)
+            return ByteBuffer.allocate(104 + bytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(56, attributes.value.toInt())
+                putInt(60, bytes.size)
+                position(104)
+                put(bytes)
+            }.array()
+        }
+    }
+
     @Test fun closedShareOnConnectedTransportIsReplacedBeforeNextImage() = runBlocking {
         Fixture().use { fixture ->
             fixture.readImage()
@@ -121,12 +174,13 @@ class SmbNetworkImageLoadingTest {
 
     private class Fixture(private val configure: ScriptedConnection.() -> Unit = {}) : AutoCloseable {
         val connections = CopyOnWriteArrayList<ScriptedConnection>()
-        val reader = NetworkFileReader { config ->
+        val clientFactory: (SmbConfig) -> SMBClient = { config ->
             object : SMBClient(config) {
                 override fun connect(hostname: String, port: Int): Connection =
                     ScriptedConnection(config, this).apply(configure).also { connections += it }
             }
         }
+        val reader = NetworkFileReader(clientFactory)
         init {
             RConfig.initEnCryptAndDecrypt({ it }, { it }, { it }, { it })
         }
@@ -145,7 +199,9 @@ class SmbNetworkImageLoadingTest {
         Connection(config, client, SMBEventBus(), ServerList()) {
         private val protocol = NegotiatedProtocol(SMB2Dialect.SMB_2_1, 65536, 65536, 65536, true)
         private var connected = true
+        var failDisconnect = false
         var beforeOpen: ((DiskShare) -> Unit)? = null
+        var directoryReplies: Iterator<SMB2QueryDirectoryResponse>? = null
         private var readCount = 0
         private val scriptedSession: Session = object : Session(this, config, AuthenticationContext.anonymous(),
             SMBEventBus(), PathResolver.LOCAL, null, null) {
@@ -156,10 +212,14 @@ class SmbNetworkImageLoadingTest {
                     is SMB2CreateRequest -> {
                         readCount = 0
                         object : SMB2CreateResponse() {
-                            override fun getFileAttributes() = setOf(FileAttributes.FILE_ATTRIBUTE_NORMAL)
+                            override fun getFileAttributes() = setOf(
+                                if (directoryReplies == null) FileAttributes.FILE_ATTRIBUTE_NORMAL
+                                else FileAttributes.FILE_ATTRIBUTE_DIRECTORY
+                            )
                             override fun getFileId() = SMB2FileId(ByteArray(8), ByteArray(8))
                         }
                     }
+                    is SMB2QueryDirectoryRequest -> checkNotNull(directoryReplies).next()
                     is SMB2ReadRequest -> {
                         val bytes = if (readCount++ == 0) byteArrayOf(1, 2, 3) else byteArrayOf()
                         object : SMB2ReadResponse() {
@@ -168,7 +228,10 @@ class SmbNetworkImageLoadingTest {
                         }
                     }
                     is SMB2Close -> SMB2Close()
-                    is SMB2TreeDisconnect -> SMB2TreeDisconnect()
+                    is SMB2TreeDisconnect -> {
+                        if (failDisconnect) throw java.io.IOException("Connection reset on share disconnect")
+                        SMB2TreeDisconnect()
+                    }
                     else -> error("Unexpected SMB packet: ${packet.javaClass.simpleName}")
                 }
                 return CompletableFuture.completedFuture(response as T)

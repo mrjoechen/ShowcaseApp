@@ -1,8 +1,10 @@
 package com.alpha.showcase.common.ui.play
 
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import com.alpha.showcase.common.mtphoto.MTPhotoFile
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.utils.Log
 import kotlinx.atomicfu.atomic
@@ -26,6 +28,7 @@ import kotlin.math.abs
  */
 internal fun stableMediaKey(item: Any?): Any? = when (item) {
     is NetworkFile -> item.path
+    is MTPhotoFile -> Triple(item.sourceKey, item.albumId, item.fileId)
     is UrlWithAuth -> item.url
     is ResolvedImageModel -> item.stableKey
     is DataWithType -> stableMediaKey(item.data)
@@ -85,6 +88,9 @@ internal data class PreparedPagingRefresh(
      * The reducer still guards unexpected exceptions before touching paging state.
      */
     val commitCandidatePin: () -> Boolean,
+    // An incremental refresh also prepares the resident window beyond page zero.
+    val additionalPages: Map<Int, List<Any>> = emptyMap(),
+    val locateSuccessor: (suspend (Any) -> Int?)? = null,
 ) {
     init {
         require(totalCount >= 0)
@@ -93,6 +99,20 @@ internal data class PreparedPagingRefresh(
                 (totalCount > 0 && firstPage.isNotEmpty()),
         )
     }
+}
+
+/** Only removed identities need a fallback. Walk backwards so a run of deletions
+ * maps to the same surviving neighbour, even across the end of the old queue. */
+internal fun listSuccessors(previous: List<Any>, current: List<Any>): suspend (Any) -> Int? {
+    val positions = current.indices.associateBy { stableMediaKey(current[it]) }
+    var next = previous.firstNotNullOfOrNull { positions[stableMediaKey(it)] } ?: 0
+    val removed = mutableMapOf<Any, Int>()
+    for (i in previous.indices.reversed()) {
+        val key = stableMediaKey(previous[i]) ?: continue
+        val position = positions[key]
+        if (position == null) removed[key] = next else next = position
+    }
+    return { item -> removed[stableMediaKey(item)] }
 }
 
 /**
@@ -135,7 +155,8 @@ class PagingPlayItems(
             return PagingPlayItems(
                 totalCount = list.size,
                 initialPage = list,
-                pageSize = list.size.coerceAtLeast(1),
+                // This source lives in one page, even after its contents grow.
+                pageSize = Int.MAX_VALUE,
                 coroutineScope = scope,
                 loadPage = { _, _ -> emptyList() }
             )
@@ -159,6 +180,33 @@ class PagingPlayItems(
     val generation: Int get() = _generation.intValue
 
     private val pages = mutableStateMapOf<Int, List<Any>>()
+    internal fun loadedPages(): Map<Int, List<Any>> = pages.toMap()
+
+    // Only grids need these keys. Repeated URLs must own separate compositions,
+    // and an unloaded tile must never borrow the fallback photo's key.
+    private val gridKeys = derivedStateOf {
+        val occurrences = mutableMapOf<String, Int>()
+        buildMap<Int, String> {
+            for (page in pages.keys.sorted()) {
+                pages.getValue(page).forEachIndexed { offset, item ->
+                    val identity = stableMediaKey(item).toString()
+                    val occurrence = occurrences[identity] ?: 0
+                    occurrences[identity] = occurrence + 1
+                    put(page * pageSize + offset, "$occurrence:$identity")
+                }
+            }
+        }
+    }
+
+    internal fun gridKey(index: Int): Any = gridKeys.value[index] ?: index
+
+    private val gridIndices = derivedStateOf { gridKeys.value.entries.associate { it.value to it.key } }
+
+    internal fun gridIndex(key: Any): Int = when (key) {
+        is Int -> if (key in 0 until size && gridKey(key) == key) key else -1
+        is String -> gridIndices.value[key] ?: -1
+        else -> -1
+    }
 
     private data class PageLoadIdentity(
         val generation: Int,
@@ -215,6 +263,8 @@ class PagingPlayItems(
     internal var onPreparedCommitFailure: ((Throwable) -> Unit)? = null
     internal var onFailure: ((PagingFailureStage, Int?, Throwable) -> Unit)? = null
     internal var onRefreshExhausted: (() -> Unit)? = null
+    internal var refreshSource: suspend () -> Unit = {}
+    private var locateSuccessor: (suspend (Any) -> Int?)? = null
 
     private class RefreshTicket(
         val generationAtClaim: Int,
@@ -308,6 +358,9 @@ class PagingPlayItems(
                 totalCount = newTotalCount,
                 firstPage = freshPage0,
                 commitCandidatePin = { true },
+                locateSuccessor = if (totalCount <= pageSize && newTotalCount <= pageSize) {
+                    listSuccessors(pages[0].orEmpty(), freshPage0)
+                } else null,
             )
         }
     }
@@ -504,6 +557,7 @@ class PagingPlayItems(
                         return@synchronized
                     }
                     pages.clear()
+                    locateSuccessor = null
                     stalePages.clear()
                     loadingPages.clear()
                     pageAttemptRevisions.clear()
@@ -617,18 +671,25 @@ class PagingPlayItems(
         }
         if (!pinCommitted) return PreparedApplyResult.Rejected
 
-        val previousPages = pages.toMap()
-        pages.clear()
+        locateSuccessor = prepared.locateSuccessor
         stalePages.clear()
-        if (prepared.totalCount > 0) {
-            previousPages.forEach { (pageNum, items) ->
-                if (pageNum != 0) stalePages[pageNum] = items
-            }
+        // Preserve unchanged pages. A page loaded while the diff was being
+        // prepared can only be used as a fallback until its new rows arrive.
+        for ((number, items) in pages.toMap()) {
+            if (number == 0 || number in prepared.additionalPages) continue
+            pages.remove(number)
+            if (number * pageSize < prepared.totalCount) stalePages[number] = items
         }
         loadingPages.clear()
         pageAttemptRevisions.clear()
-        if (prepared.firstPage.isNotEmpty()) {
+        if (prepared.firstPage.isEmpty()) {
+            pages.clear()
+        } else {
             pages[0] = prepared.firstPage
+            for ((number, items) in prepared.additionalPages) {
+                // Don't resurrect a page evicted during preparation.
+                if (number in pages) pages[number] = items
+            }
         }
         _totalCount.intValue = prepared.totalCount
         _pagesRevision.intValue += 1
@@ -798,9 +859,13 @@ class PagingPlayItems(
      * of which pages are loaded. Null when no locator is wired (static lists),
      * the item no longer exists in the refreshed data, or the lookup failed.
      */
-    suspend fun locate(item: Any?): Int? {
-        if (item == null) return null
-        val locator = locateIndex ?: return null
+    suspend fun locate(item: Any?): Int? = resolvePosition(item, locateIndex)
+
+    /** Position of the next surviving photo in the order before the last refresh. */
+    internal suspend fun successorOf(item: Any?): Int? = resolvePosition(item, locateSuccessor)
+
+    private suspend fun resolvePosition(item: Any?, locator: (suspend (Any) -> Int?)?): Int? {
+        if (item == null || locator == null) return null
         // Cancellation MUST propagate: swallowing it would let a cancelled
         // reconcile (source swap tearing down the effect) continue and act on a
         // "not found" that never happened. Only real lookup failures become null.

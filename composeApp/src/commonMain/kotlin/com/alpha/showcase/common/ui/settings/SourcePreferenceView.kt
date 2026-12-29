@@ -5,20 +5,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AutoMode
 import androidx.compose.material.icons.outlined.Fullscreen
-import androidx.compose.material.icons.outlined.OpenInFull
-import androidx.compose.material.icons.outlined.VideoFile
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.runtime.Composable
+import com.alpha.showcase.common.ui.view.CheckItem
 import com.alpha.showcase.common.ui.view.SwitchItem
-import com.alpha.showcase.common.ui.view.TextTitleMedium
 import isDesktop
 import isWeb
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import showcaseapp.composeapp.generated.resources.Res
+import showcaseapp.composeapp.generated.resources._off
 import showcaseapp.composeapp.generated.resources.auto_open_latest_source
 import showcaseapp.composeapp.generated.resources.auto_play_full_screen
-import showcaseapp.composeapp.generated.resources.contain_video
+import showcaseapp.composeapp.generated.resources.auto_refresh_source_content
 import showcaseapp.composeapp.generated.resources.recursive_source_folder
-import showcaseapp.composeapp.generated.resources.source_preference
+import showcaseapp.composeapp.generated.resources.source_refresh_hours
 
 
 /**
@@ -44,14 +45,18 @@ fun SourcePreferenceView(
                 onSet(SourcePreferenceItem.RecursiveDir, it)
             })
 
-//        SwitchItem(
-//            Icons.Outlined.Refresh,
-//            check = settings.autoRefresh,
-//            desc = stringResource(Res.string.auto_refresh_source_content),
-//            onCheck = {
-//                onSet(SourcePreferenceItem.AutoRefresh, it)
-//            })
-//
+        val refreshOptions = Settings.sourceRefreshOptions.map { hours ->
+            hours to if (hours == 0) stringResource(Res.string._off)
+            else pluralStringResource(Res.plurals.source_refresh_hours, hours, hours)
+        }
+        CheckItem(
+            icon = Icons.Outlined.Refresh,
+            value = refreshOptions.first { it.first == settings.sourceRefreshIntervalHours },
+            desc = stringResource(Res.string.auto_refresh_source_content),
+            choices = refreshOptions,
+            onCheck = { onSet(SourcePreferenceItem.AutoRefresh, it.first) }
+        )
+
 //        SwitchItem(
 //            Icons.Outlined.VideoFile,
 //            check = settings.supportVideo,

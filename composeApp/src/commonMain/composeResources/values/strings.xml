@@ -105,7 +105,11 @@
     <string name="cache_size">Cache size</string>
     <string name="recursive_source_folder">Include the contents of subfolder</string>
     <string name="auto_open_latest_source">Auto open latest source</string>
-    <string name="auto_refresh_source_content">Auto refresh source content</string>
+    <string name="auto_refresh_source_content">Auto-refresh source content</string>
+    <plurals name="source_refresh_hours">
+        <item quantity="one">%1$d hour</item>
+        <item quantity="other">%1$d hours</item>
+    </plurals>
     <string name="contain_video">Contain Video</string>
     <string name="about">About</string>
     <string name="current_version">Current Version</string>

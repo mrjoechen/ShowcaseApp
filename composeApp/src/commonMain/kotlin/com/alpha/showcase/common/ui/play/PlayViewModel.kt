@@ -1,6 +1,7 @@
 package com.alpha.showcase.common.ui.play
 
 import com.alpha.showcase.common.cache.CacheSyncResult
+import com.alpha.showcase.common.cache.MediaDiff
 import com.alpha.showcase.common.mtphoto.MTPhotoFile
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Ftp
@@ -17,7 +18,6 @@ import com.alpha.showcase.common.networkfile.storage.remote.Smb
 import com.alpha.showcase.common.networkfile.storage.remote.TMDBSource
 import com.alpha.showcase.common.networkfile.storage.remote.UnSplashSource
 import com.alpha.showcase.common.networkfile.storage.remote.WebDav
-import com.alpha.showcase.common.networkfile.util.getStringRandom
 import com.alpha.showcase.common.networkfile.util.RConfig
 import com.alpha.showcase.common.repo.CachedSourceInfo
 import com.alpha.showcase.common.repo.RepoManager
@@ -25,23 +25,30 @@ import com.alpha.showcase.common.repo.S3_OBJECT_KEY
 import com.alpha.showcase.common.repo.S3ObjectUrlSigner
 import com.alpha.showcase.common.repo.SourceListRepo
 import com.alpha.showcase.common.repo.createS3ObjectUrlSigner
+import com.alpha.showcase.common.repo.webDavOrigin
 import com.alpha.showcase.common.ui.ext.getSimpleMessage
 import com.alpha.showcase.common.ui.settings.SortRule
 import com.alpha.showcase.common.ui.vm.UiState
 import com.alpha.showcase.common.utils.Log
 import io.ktor.http.HttpHeaders
-import io.ktor.http.Url
-import io.ktor.http.fullPath
 import io.ktor.utils.io.core.toByteArray
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.random.Random
+
+/** Keep surviving items in their relative random order when the list grows or shrinks. */
+private fun List<Any>.shuffledForSession(seed: Long): List<Any> =
+    map { item -> Random(seed xor stableMediaKey(item).hashCode().toLong()).nextLong() to item }
+        .sortedWith(compareBy<Pair<Long, Any>> { it.first }.thenBy { stableMediaKey(it.second).toString() })
+        .map { it.second }
 
 internal suspend fun convertNetworkFilesForPlayback(
     api: RemoteApi,
@@ -49,15 +56,20 @@ internal suspend fun convertNetworkFilesForPlayback(
     signingDispatcher: CoroutineDispatcher = Dispatchers.Default,
     resolveS3Signer: suspend (S3Source) -> S3ObjectUrlSigner = { createS3ObjectUrlSigner(it) },
 ): List<Any> = when (api) {
-    is WebDav -> files.map { networkFile ->
-        UrlWithAuth(
-            url = api.url.replace(Url(api.url).fullPath, "") +
-                if (networkFile.path.startsWith("/")) networkFile.path else "/${networkFile.path}",
-            key = HttpHeaders.Authorization,
-            value = "Basic ${Base64.encode("${api.user}:${RConfig.decryptAsync(api.passwd)}".toByteArray())}",
-            cacheKey = com.alpha.showcase.common.networkImageCacheKey(networkFile),
-            origin = PlaybackFileOrigin(api.name, api.schema.trimEnd(':', '/'), networkFile.fileName),
-        )
+    is WebDav -> if (files.isEmpty()) {
+        emptyList()
+    } else {
+        val origin = webDavOrigin(api.url)
+        val auth = "Basic ${Base64.encode("${api.user}:${RConfig.decryptAsync(api.passwd)}".toByteArray())}"
+        files.map { networkFile ->
+            UrlWithAuth(
+                url = origin + "/" + networkFile.path.removePrefix("/"),
+                key = HttpHeaders.Authorization,
+                value = auth,
+                cacheKey = com.alpha.showcase.common.networkImageCacheKey(networkFile),
+                origin = PlaybackFileOrigin(api.name, api.schema.trimEnd(':', '/'), networkFile.fileName),
+            )
+        }
     }
     is S3Source -> if (files.isEmpty()) {
         emptyList()
@@ -108,7 +120,7 @@ private sealed interface S3PlaybackResolution {
 internal fun cachePathCandidates(api: RemoteApi, item: Any): List<String> {
     return when {
         api is WebDav && item is UrlWithAuth -> {
-            val base = api.url.replace(Url(api.url).fullPath, "")
+            val base = webDavOrigin(api.url)
             val stripped = item.url.removePrefix(base)
             listOf(stripped, stripped.removePrefix("/")).distinct()
         }
@@ -173,12 +185,12 @@ private fun playbackDateKey(item: Any): String = when (item) {
     else -> ""
 }
 
-open class PlayViewModel {
+open class PlayViewModel(repo: RepoManager? = null) {
 
     companion object : PlayViewModel()
 
     private val sourceRepo by lazy {
-        RepoManager()
+        repo ?: RepoManager()
     }
 
     private val sourceListRepo by lazy {
@@ -190,7 +202,8 @@ open class PlayViewModel {
         api: RemoteApi,
         recursive: Boolean = false,
         supportVideo: Boolean = false,
-        sortRule: Int = -1
+        sortRule: Int = -1,
+        shuffleSeed: Long = Random.nextLong(),
     ): UiState<List<Any>> = playbackUiStateBoundary {
 
         var imageFiles = withContext(Dispatchers.Default) {
@@ -209,7 +222,7 @@ open class PlayViewModel {
 
 
                     SortRule.Random.value -> {
-                        list.shuffled()
+                        list.shuffledForSession(shuffleSeed)
                     }
 
                     SortRule.NameAsc.value -> {
@@ -332,16 +345,18 @@ open class PlayViewModel {
         supportVideo: Boolean = false,
         sortRule: Int = -1,
         coroutineScope: CoroutineScope,
+        forceRefresh: Boolean = false,
     ): UiState<PagingPlayItems> = playbackUiStateBoundary {
         withContext(Dispatchers.Default) {
-            val cacheResult = sourceRepo.ensureCacheReady(api, recursive, supportVideo)
+            val cacheResult = sourceRepo.ensureCacheReady(api, recursive, supportVideo, forceRefresh)
             val cachedInfo = cacheResult.getOrNull()
 
             if (cachedInfo != null) {
                 val session = PagedSourceSession(cachedInfo)
-                val shuffleSeed = kotlin.random.Random.nextLong()
+                val shuffleSeed = Random.nextLong()
                 val result = buildPagedResult(
                     api = api,
+                    recursive = recursive,
                     session = session,
                     supportVideo = supportVideo,
                     sortRule = sortRule,
@@ -350,16 +365,6 @@ open class PlayViewModel {
                 )
 
                 if (result is UiState.Content) {
-                    // We have data now; keep it in sync with later cache changes.
-                    observeSyncCompletion(
-                        pagingItems = result.data,
-                        session = session,
-                        api = api,
-                        supportVideo = supportVideo,
-                        sortRule = sortRule,
-                        coroutineScope = coroutineScope,
-                        shuffleSeed = shuffleSeed,
-                    )
                     return@withContext result
                 }
 
@@ -375,6 +380,7 @@ open class PlayViewModel {
                 // every interleaving converges on the post-sync truth.
                 return@withContext awaitSlowSyncRecovery(
                     api = api,
+                    recursive = recursive,
                     cachedInfo = cachedInfo,
                     supportVideo = supportVideo,
                     sortRule = sortRule,
@@ -392,13 +398,37 @@ open class PlayViewModel {
                 )
             }
 
-            val fullResult = getImageFileInfo(api, recursive, supportVideo, sortRule)
+            val seed = Random.nextLong()
+            val fullResult = getImageFileInfo(api, recursive, supportVideo, sortRule, seed)
             return@withContext when (fullResult) {
                 is UiState.Content -> {
                     if (fullResult.data.isEmpty()) {
                         UiState.Error("No content found!")
                     } else {
-                        UiState.Content(PagingPlayItems.fromList(fullResult.data, coroutineScope))
+                        val items = PagingPlayItems.fromList(fullResult.data, coroutineScope)
+                        items.refreshSource = {
+                            // Non-cache sources already load a complete list. Compare it
+                            // in memory, retaining existing objects for unchanged entries.
+                            val old = items.loadedPages()[0].orEmpty()
+                            val prepared = withContext(Dispatchers.Default) {
+                                val result = getImageFileInfo(api, recursive, supportVideo, sortRule, seed)
+                                val fresh = (result as? UiState.Content)?.data
+                                if (fresh == null || fresh == old) null else {
+                                    val existing = old.associateBy(::stableMediaKey)
+                                    val updated = fresh.map { item ->
+                                        existing[stableMediaKey(item)]?.takeIf { it == item } ?: item
+                                    }
+                                    PreparedPagingRefresh(
+                                        totalCount = updated.size,
+                                        firstPage = updated,
+                                        commitCandidatePin = { true },
+                                        locateSuccessor = listSuccessors(old, updated),
+                                    )
+                                }
+                            }
+                            if (prepared != null) items.refreshPrepared { prepared }
+                        }
+                        UiState.Content(items)
                     }
                 }
                 is UiState.Error -> UiState.Error(fullResult.msg ?: "Error")
@@ -408,82 +438,15 @@ open class PlayViewModel {
     }
 
     private fun observeSyncCompletion(
-        pagingItems: PagingPlayItems,
-        session: PagedSourceSession,
-        api: RemoteApi,
-        supportVideo: Boolean,
-        sortRule: Int,
+        cachedInfo: CachedSourceInfo,
         coroutineScope: CoroutineScope,
-        shuffleSeed: Long,
+        reconcile: suspend () -> Unit,
     ) {
         coroutineScope.launchBoundedRecoveryObserver(
-            // Await THIS sync's terminal event exactly once — no shared-flow
-            // racing, no cross-source contamination, and no replayed side effects.
-            awaitEvent = { session.info.syncCompletion.await() },
+            awaitEvent = { cachedInfo.syncCompletion.await() },
             reconcile = { result ->
-                withContext(Dispatchers.Default) {
-                    when (result) {
-                        // Cache was already fresh: nothing on disk changed, keep pages.
-                        is CacheSyncResult.AlreadyFresh -> Unit
-                        // Completed OR Failed both reconcile against the DB:
-                        //  - Completed: the DB may have been rewritten (added/replaced/
-                        //    removed/re-sorted), so stale loaded pages must not mix with
-                        //    fresh ones.
-                        //  - Failed: the cache layer has settled metadata after either
-                        //    rolling back failed refresh rows or committing a first-sync
-                        //    partial result. Re-read the surviving cache so the UI keeps
-                        //    existing data when possible and only empties when DB truth
-                        //    is actually empty.
-                        is CacheSyncResult.Completed, is CacheSyncResult.Failed -> {
-                            val current = session.info
-                            val newVersion = sourceRepo.resolveCommittedSyncVersion(current)
-                            // The insertion-order snapshot was only ever a stability
-                            // measure while the first sync's rows were growing. A
-                            // name/date sort must EXIT it now that the sync reached a
-                            // terminal state — otherwise the user's chosen ordering
-                            // would stay insertion-ordered for the whole session.
-                            // Random keeps it (ordering is invisible behind the
-                            // client-side shuffle, and skipping the refresh below
-                            // avoids pointless churn).
-                            val wantsSortedOrder = sortRule != SortRule.Random.value
-                            val exitSnapshot = current.initialSnapshot && wantsSortedOrder
-                            val repinned = current.copy(
-                                committedSyncVersion = newVersion,
-                                initialSnapshot = current.initialSnapshot && !wantsSortedOrder &&
-                                    newVersion == current.committedSyncVersion,
-                            )
-                            val newCount = sourceRepo.countMedia(repinned, supportVideo)
-                            when {
-                                // Same version AND same count = exactly the rows the UI
-                                // is already showing (a version's rows are immutable once
-                                // its sync ended). Skip the refresh unless the session
-                                // still owes the user a sorted ordering: re-sampling
-                                // would only cause visual churn. This covers a failed
-                                // refresh that rolled back, AND the Unsplash rate-limit
-                                // case where the first sync's partial rows were committed
-                                // as the same version this session already displays.
-                                !exitSnapshot && newVersion == current.committedSyncVersion &&
-                                    newCount == pagingItems.totalCount -> Unit
-                                else -> {
-                                    pagingItems.refreshPrepared(
-                                        claimIf = { session.info === current },
-                                    ) {
-                                        prepareCandidateRefresh(
-                                            candidate = repinned,
-                                            api = api,
-                                            supportVideo = supportVideo,
-                                            sortRule = sortRule,
-                                            shuffleSeed = shuffleSeed,
-                                            commitCandidatePin = {
-                                                session.commitCandidate(current, repinned)
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // A failed first sync can still have committed a playable partial result.
+                if (result !is CacheSyncResult.AlreadyFresh) reconcile()
             },
             onAttemptFailure = { stage, attempt, failure ->
                 Log.e(
@@ -513,6 +476,7 @@ open class PlayViewModel {
     @OptIn(ExperimentalEncodingApi::class)
     private suspend fun awaitSlowSyncRecovery(
         api: RemoteApi,
+        recursive: Boolean,
         cachedInfo: CachedSourceInfo,
         supportVideo: Boolean,
         sortRule: Int,
@@ -528,15 +492,17 @@ open class PlayViewModel {
                 // for this source key.
                 val newVersion = sourceRepo.resolveCommittedSyncVersion(cachedInfo)
                 val session = PagedSourceSession(
-                    cachedInfo.copy(committedSyncVersion = newVersion)
+                    cachedInfo.copy(committedSyncVersion = newVersion, initialSnapshot = false)
                 )
                 val recovered = buildPagedResult(
                     api = api,
+                    recursive = recursive,
                     session = session,
                     supportVideo = supportVideo,
                     sortRule = sortRule,
                     coroutineScope = coroutineScope,
-                    shuffleSeed = kotlin.random.Random.nextLong(),
+                    shuffleSeed = Random.nextLong(),
+                    observeInitialSync = false,
                 )
                 when (recovered) {
                     is UiState.Content -> recovered
@@ -554,32 +520,32 @@ open class PlayViewModel {
     @OptIn(ExperimentalEncodingApi::class)
     private suspend fun buildPagedResult(
         api: RemoteApi,
+        recursive: Boolean,
         session: PagedSourceSession,
         supportVideo: Boolean,
         sortRule: Int,
         coroutineScope: CoroutineScope,
         shuffleSeed: Long,
+        observeInitialSync: Boolean = true,
     ): UiState<PagingPlayItems> {
         val cachedInfo = session.info
-        val totalCount = sourceRepo.countMedia(cachedInfo, supportVideo)
+        // Freeze the first scan at a row boundary before sorting. Later batches can
+        // then join the same shuffle without shifting windows we are still reading.
+        val snapshotMaxId = if (cachedInfo.initialSnapshot && sortRule == SortRule.Random.value) {
+            sourceRepo.snapshotMaxId(cachedInfo)
+        } else null
+        val totalCount = sourceRepo.countMedia(cachedInfo, supportVideo, snapshotMaxId)
         if (totalCount == 0) {
             return UiState.Error("No content found!")
         }
 
-        val isRandom = sortRule == SortRule.Random.value
-        val pageSortRule = if (isRandom) -1 else sortRule
-
-        // ONE seed per session: a page reload must reproduce the SAME order, or an
-        // evicted page coming back would silently remap its indices to different
-        // media (breaking every identity-based re-anchor). Seeding by offset keeps
-        // pages independent; a new session (or screen re-entry) still reshuffles.
+        // Sort the entire pinned version before paging. Use that same order for
+        // every lookup, including the old and new sides of a refresh.
+        val order = PagedMediaOrder(supportVideo, sortRule, shuffleSeed, snapshotMaxId)
         val firstPage = loadConvertedMediaPage(
             api = api,
             info = cachedInfo,
-            supportVideo = supportVideo,
-            pageSortRule = pageSortRule,
-            isRandom = isRandom,
-            shuffleSeed = shuffleSeed,
+            order = order,
             offset = 0,
             limit = PagingPlayItems.DEFAULT_PAGE_SIZE,
         )
@@ -599,10 +565,7 @@ open class PlayViewModel {
                         loadConvertedMediaPage(
                             api = api,
                             info = pinned,
-                            supportVideo = supportVideo,
-                            pageSortRule = pageSortRule,
-                            isRandom = isRandom,
-                            shuffleSeed = shuffleSeed,
+                            order = order,
                             offset = offset,
                             limit = limit,
                         )
@@ -613,19 +576,74 @@ open class PlayViewModel {
                 )
             },
             locateIndex = { item ->
-                // Stable-key lookup in the backing store: resolves the item's NEW
-                // index after a refresh even when its page isn't loaded. Random
-                // sessions shuffle only WITHIN a page, so the ordinal still lands
-                // in the right page; the in-memory search then pins it exactly.
                 val info = session.info
                 var located: Int? = null
                 for (candidate in cachePathCandidates(api, item)) {
-                    located = sourceRepo.locateMediaIndex(info, supportVideo, pageSortRule, candidate)
+                    located = order.locate(info, candidate)
                     if (located != null) break
                 }
                 located
             },
         )
+        suspend fun reconcileCommittedMedia() = withContext(Dispatchers.Default) {
+            val current = session.info
+            val newVersion = sourceRepo.resolveCommittedSyncVersion(current)
+            val candidate = current.copy(committedSyncVersion = newVersion, initialSnapshot = false)
+            val count = sourceRepo.countMedia(candidate, supportVideo)
+            val oldCount = pagingItems.totalCount
+            val sameVersion = newVersion == current.committedSyncVersion
+            if (sameVersion && count == oldCount) {
+                if (!current.initialSnapshot) return@withContext
+                if (snapshotMaxId != null) {
+                    session.commitCandidate(current, candidate)
+                    return@withContext
+                }
+            }
+
+            // Unbounded first snapshots use insertion order until the scan completes.
+            val diff = if (!sameVersion && !current.initialSnapshot &&
+                current.committedSyncVersion != null && newVersion != null
+            ) {
+                sourceRepo.mediaDiff(current, newVersion, supportVideo).takeIf {
+                    // A much older generation may have fallen out of grace retention.
+                    oldCount + it.added.size - it.removed.size == count
+                }
+            } else null
+            currentCoroutineContext().ensureActive()
+            if (diff?.isEmpty == true) {
+                // The new version has identical media. Move the database pin silently
+                // before the next sync purges the previous copy.
+                session.commitCandidate(current, candidate)
+                return@withContext
+            }
+
+            val removed = diff?.removed.orEmpty()
+            pagingItems.refreshPrepared(claimIf = { session.info === current }) {
+                prepareCandidateRefresh(
+                    candidate = candidate,
+                    api = api,
+                    order = order,
+                    commitCandidatePin = { session.commitCandidate(current, candidate) },
+                    diff = diff,
+                    loaded = pagingItems.loadedPages(),
+                    locateSuccessor = if (removed.isEmpty()) null else { item ->
+                        order.locateSuccessor(current, candidate, oldCount, removed, item)
+                    },
+                )
+            }
+            Unit
+        }
+        if (observeInitialSync) {
+            observeSyncCompletion(cachedInfo, coroutineScope, ::reconcileCommittedMedia)
+        }
+        pagingItems.refreshSource = {
+            val refreshed = withContext(Dispatchers.Default) {
+                sourceRepo.ensureCacheReady(api, recursive, supportVideo, forceRefresh = true).getOrThrow()
+            }
+            if (refreshed?.syncCompletion?.await() is CacheSyncResult.Completed) {
+                reconcileCommittedMedia()
+            }
+        }
         session.onPinLost = { recovery ->
             pagingItems.refreshPrepared(
                 claimIf = { session.isCurrent(recovery) },
@@ -634,9 +652,7 @@ open class PlayViewModel {
                 prepareCandidateRefresh(
                     candidate = recovery.candidate,
                     api = api,
-                    supportVideo = supportVideo,
-                    sortRule = sortRule,
-                    shuffleSeed = shuffleSeed,
+                    order = order,
                     commitCandidatePin = { session.commitRecovery(recovery) },
                 )
             }
@@ -648,37 +664,49 @@ open class PlayViewModel {
     private suspend fun prepareCandidateRefresh(
         candidate: CachedSourceInfo,
         api: RemoteApi,
-        supportVideo: Boolean,
-        sortRule: Int,
-        shuffleSeed: Long,
+        order: PagedMediaOrder,
         commitCandidatePin: () -> Boolean,
-    ): PreparedPagingRefresh? {
-        val totalCount = sourceRepo.countMedia(candidate, supportVideo)
-        if (totalCount <= 0) {
-            return PreparedPagingRefresh(
-                totalCount = totalCount,
-                firstPage = emptyList(),
-                commitCandidatePin = commitCandidatePin,
-            )
+        diff: MediaDiff? = null,
+        loaded: Map<Int, List<Any>> = emptyMap(),
+        locateSuccessor: (suspend (Any) -> Int?)? = null,
+    ): PreparedPagingRefresh? = withContext(Dispatchers.Default) {
+        val count = sourceRepo.countMedia(candidate, order.supportVideo)
+        if (count == 0) return@withContext PreparedPagingRefresh(0, emptyList(), commitCandidatePin)
+
+        // Only the bounded resident window is materialized. Reuse unchanged models
+        // across page boundaries, including authenticated WebDAV and signed S3 data.
+        val reusable = mutableMapOf<String, Any>()
+        if (diff != null) {
+            for (page in loaded.values) for (item in page) {
+                for (path in cachePathCandidates(api, item)) {
+                    if (path !in diff.modified && path !in diff.removed && path !in diff.added) {
+                        reusable[path] = item
+                    }
+                }
+            }
         }
-
-        val isRandom = sortRule == SortRule.Random.value
-        val firstPage = loadConvertedMediaPage(
-            api = api,
-            info = candidate,
-            supportVideo = supportVideo,
-            pageSortRule = if (isRandom) -1 else sortRule,
-            isRandom = isRandom,
-            shuffleSeed = shuffleSeed,
-            offset = 0,
-            limit = PagingPlayItems.DEFAULT_PAGE_SIZE,
-        )
-        if (firstPage.isEmpty()) return null
-
-        return PreparedPagingRefresh(
-            totalCount = totalCount,
-            firstPage = firstPage,
+        val pageSize = PagingPlayItems.DEFAULT_PAGE_SIZE
+        val updated = mutableMapOf<Int, List<Any>>()
+        for (number in loaded.keys + 0) {
+            val offset = number * pageSize
+            if (offset >= count) continue
+            val page = loadConvertedMediaPage(
+                api = api,
+                info = candidate,
+                order = order,
+                offset = offset,
+                limit = pageSize,
+                reusable = reusable,
+            )
+            if (page.size != minOf(pageSize, count - offset)) return@withContext null
+            updated[number] = page
+        }
+        PreparedPagingRefresh(
+            totalCount = count,
+            firstPage = checkNotNull(updated.remove(0)),
             commitCandidatePin = commitCandidatePin,
+            additionalPages = updated,
+            locateSuccessor = locateSuccessor,
         )
     }
 
@@ -686,25 +714,61 @@ open class PlayViewModel {
     private suspend fun loadConvertedMediaPage(
         api: RemoteApi,
         info: CachedSourceInfo,
-        supportVideo: Boolean,
-        pageSortRule: Int,
-        isRandom: Boolean,
-        shuffleSeed: Long,
+        order: PagedMediaOrder,
         offset: Int,
         limit: Int,
+        reusable: Map<String, Any> = emptyMap(),
     ): List<Any> {
-        val rawPage = sourceRepo.loadMediaPage(
-            info,
-            supportVideo,
-            pageSortRule,
-            offset = offset,
-            limit = limit,
-        )
-        val converted = convertNetworkFiles(api, rawPage)
-        return if (isRandom) {
-            converted.shuffled(kotlin.random.Random(shuffleSeed + offset))
+        val rawPage = order.page(info, offset, limit)
+        return if (reusable.isEmpty()) {
+            convertNetworkFiles(api, rawPage)
         } else {
-            converted
+            val missing = rawPage.filterNot { it.path in reusable }
+            val fresh = convertNetworkFiles(api, missing).iterator()
+            rawPage.map { reusable[it.path] ?: fresh.next() }
+        }
+    }
+
+    private inner class PagedMediaOrder(
+        val supportVideo: Boolean,
+        private val sortRule: Int,
+        seed: Long,
+        private val snapshotMaxId: Long?,
+    ) {
+        private val shuffleSeed = seed.takeIf { sortRule == SortRule.Random.value }
+
+        suspend fun page(info: CachedSourceInfo, offset: Int, limit: Int) =
+            sourceRepo.loadMediaPage(info, supportVideo, sortRule, offset, limit, shuffleSeed, snapshotMaxId)
+
+        suspend fun locate(info: CachedSourceInfo, path: String) =
+            sourceRepo.locateMediaIndex(info, supportVideo, sortRule, path, shuffleSeed, snapshotMaxId)
+
+        // The cache retains the previous committed version. Walk it only when the
+        // visible item disappeared, then locate the survivor under the new sort.
+        suspend fun locateSuccessor(
+            previous: CachedSourceInfo,
+            current: CachedSourceInfo,
+            previousCount: Int,
+            removed: Set<String>,
+            item: Any,
+        ): Int? = withContext(Dispatchers.Default) {
+            val path = cachePathCandidates(previous.remoteApi, item).firstOrNull { it in removed }
+                ?: return@withContext null
+            if (removed.size == previousCount) return@withContext 0
+            val index = locate(previous, path) ?: return@withContext null
+            var offset = (index + 1) % previousCount
+            // Including the removed anchor, at most removed.size steps are needed.
+            var remaining = removed.size
+            while (remaining > 0) {
+                val limit = minOf(remaining, previousCount - offset, PagingPlayItems.DEFAULT_PAGE_SIZE)
+                val rows = page(previous, offset, limit)
+                if (rows.isEmpty()) break
+                val survivor = rows.firstOrNull { it.path !in removed }
+                if (survivor != null) return@withContext locate(current, survivor.path)
+                remaining -= rows.size
+                offset = (offset + rows.size) % previousCount
+            }
+            null
         }
     }
 

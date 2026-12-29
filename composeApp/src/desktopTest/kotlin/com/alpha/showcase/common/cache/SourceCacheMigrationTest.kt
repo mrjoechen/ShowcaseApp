@@ -4,6 +4,7 @@ import androidx.room3.testing.MigrationTestHelper
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import com.alpha.showcase.common.cache.entity.cachedShuffleKey
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -14,8 +15,7 @@ import kotlin.test.assertTrue
  * REAL migration coverage: each test opens an actual old-schema database built
  * from the exported schema JSONs (composeApp/schemas), seeds legacy rows with raw
  * SQL, runs the production migration chain ([sourceCacheMigrations] + the 1->2
- * AutoMigration) and validates the historical v5 schema, the resulting v6
- * schema, and the retained data.
+ * AutoMigration) and validates the schemas and retained data through v7.
  * Complements [CachedItemVersionCoexistenceTest], which only exercises a
  * freshly-created database.
  */
@@ -84,6 +84,26 @@ class SourceCacheMigrationTest {
             VALUES ('unsplash', 'k1', 1, 2, $totalItems, 'STALE_WHILE_REVALIDATE', 0, NULL, '$status', 'hash')
             """.trimIndent()
         )
+    }
+
+    @Test
+    fun migrateFrom6To7_backfillsStableShuffleKeysInBatches() = runTest {
+        val helper = newHelper()
+        helper.createDatabase(version = 6).use { db ->
+            repeat(520) { i ->
+                db.insertItemV1V3V4("/相册/$i.jpg", "$i.jpg", "image/jpeg", 100, mediaKindColumn = true)
+            }
+            db.insertItemV1V3V4("/相册/0.jpg", "0.jpg", "image/jpeg", 200, mediaKindColumn = true)
+            db.execSQL("DELETE FROM cached_items WHERE id = 125")
+        }
+        helper.runMigrationsAndValidate(7, sourceCacheMigrations.toList()).use { db ->
+            assertEquals(520, db.queryLong("SELECT COUNT(*) FROM cached_items"))
+            db.prepare("SELECT path, shuffle_key FROM cached_items").use { rows ->
+                while (rows.step()) {
+                    assertEquals(cachedShuffleKey(rows.getText(0)), rows.getInt(1))
+                }
+            }
+        }
     }
 
     @Test

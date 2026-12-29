@@ -97,7 +97,9 @@ private class SquareLazyItemProvider(
     override val itemCount: Int
         get() = items.size
 
-    override fun getKey(index: Int): Any = index
+    override fun getKey(index: Int): Any = items.gridKey(index)
+
+    override fun getIndex(key: Any): Int = items.gridIndex(key)
 
     override fun getContentType(index: Int): Any = SQUARE_ITEM_CONTENT_TYPE
 
@@ -124,7 +126,7 @@ private class SquareLazyItemProvider(
                 )
         ) {
             PagerItem(
-                state = mediaStates.get(index, data, fitSize.value),
+                state = mediaStates.get(key, data, fitSize.value),
                 modifier = Modifier.fillMaxSize(),
                 active = active,
                 readMetadata = false,

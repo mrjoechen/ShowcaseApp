@@ -10,10 +10,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -32,7 +30,7 @@ fun FadeLayout(
 ) {
 
     if (pagingItems.size > 0) {
-        var currentImageIndex by remember { mutableIntStateOf(0) }
+        val slots = rememberPlaybackSlots(pagingItems)
         var showOpButton by remember { mutableStateOf(false) }
         LaunchedEffect(showOpButton) {
             if (showOpButton) {
@@ -40,26 +38,8 @@ fun FadeLayout(
                 showOpButton = false
             }
         }
-        var currentData by remember {
-            mutableStateOf<Any?>(null)
-        }
-
-        // A dataset shrink can strand currentImageIndex beyond the new size. get()
-        // wraps for display, but the STORED index must be folded too or the next
-        // advance jumps ((850+1) % 300) instead of stepping from the shown image.
-        // Prefer the on-screen item's new index when it is still locatable in
-        // loaded pages (identity re-anchor); otherwise fold by modulo.
-        LaunchedEffect(pagingItems) {
-            snapshotFlow { pagingItems.size }.collect { size ->
-                if (size > 0 && currentImageIndex >= size) {
-                    currentImageIndex = (currentData?.let { pagingItems.indexOfLoaded(it) }
-                        ?: (currentImageIndex % size)).coerceIn(0, size - 1)
-                }
-            }
-        }
-
         val draggableState = rememberDraggableState {}
-        val targetState = pagingItems[currentImageIndex]
+        val targetState = slots.items.first()
         val mediaState = rememberMediaItemState(targetState, fitSize)
         val overlays = MediaOverlayConfig.forStyle(SHOWCASE_MODE_FADE)
         var summaryVisible by remember { mutableStateOf(true) }
@@ -73,11 +53,11 @@ fun FadeLayout(
             }
         }
         val progress = rememberImagePlaybackProgress(switchDuration, current = {
-            ImagePlaybackFrame(currentImageIndex to mediaState, mediaState.ready,
+            ImagePlaybackFrame(slots.step to mediaState, mediaState.ready,
                 enabled = pagingItems.size > 1 && !mediaState.data.isVideo())
         }) {
             val size = pagingItems.size
-            if (size > 1) currentImageIndex = (currentImageIndex + 1) % size
+            if (size > 1) slots.advance()
         }
 
         Box(
@@ -86,7 +66,7 @@ fun FadeLayout(
                 .clipToBounds()
                 .playbackArrowKeys { direction ->
                     val size = pagingItems.size
-                    if (size > 0) currentImageIndex = (currentImageIndex + direction).coerceIn(0, size - 1)
+                    if (size > 0) slots.index = (slots.index + direction).coerceIn(0, size - 1)
                 }
                 .mediaActivity {
                     showOpButton = true
@@ -98,10 +78,10 @@ fun FadeLayout(
                     onDragStopped = {
                         val size = pagingItems.size
                         if (size > 0 && abs(it) > 50f) {
-                            currentImageIndex = if (it < 0) {
-                                (currentImageIndex + 1 + size) % size
+                            slots.index = if (it < 0) {
+                                (slots.index + 1 + size) % size
                             } else {
-                                if (currentImageIndex <= 0) 0 else (currentImageIndex - 1 + size) % size
+                                if (slots.index <= 0) 0 else (slots.index - 1 + size) % size
                             }
                         }
                     })
@@ -118,10 +98,9 @@ fun FadeLayout(
                     onInteraction = { entry.interact(overlays, it) },
                 ) {
                     if (entry === mediaState) {
-                        currentData = it
                         val size = pagingItems.size
                         if (size > 0 && targetState.isVideo()) {
-                            currentImageIndex = (currentImageIndex + 1) % size
+                            slots.index = (slots.index + 1) % size
                         }
                     }
                 }
@@ -134,13 +113,13 @@ fun FadeLayout(
             )
             ChangePage(
                 show = showOpButton,
-                canScrollForward = currentImageIndex < pagingItems.size - 1,
-                canScrollBackward = currentImageIndex > 0,
+                canScrollForward = slots.index < pagingItems.size - 1,
+                canScrollBackward = slots.index > 0,
                 onForward = {
-                    if (currentImageIndex < pagingItems.size - 1) currentImageIndex += 1
+                    if (slots.index < pagingItems.size - 1) slots.index += 1
                 },
                 onBackward = {
-                    if (pagingItems.size > 0 && currentImageIndex > 0) currentImageIndex -= 1
+                    if (pagingItems.size > 0 && slots.index > 0) slots.index -= 1
                 },
             )
             val progressDuration = switchDuration.takeIf { it > 0 } ?: DEFAULT_PERIOD

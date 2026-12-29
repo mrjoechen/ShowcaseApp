@@ -33,24 +33,24 @@ class FinitePagerCountController internal constructor(
     // consulted as the re-anchor identity when the frozen window has no record.
     private val shownItem: () -> Any?,
 ) {
-    // Keep the adopted count separate from any temporary growth needed solely to
-    // make a snap destination addressable. A cancelled/stale snap never commits
-    // its generation's count; if it already reached a newly exposed page, that
-    // temporary range stays frozen until the next valid plan re-anchors it.
     private var adoptedDisplayCountState by mutableIntStateOf(data.size.coerceAtLeast(1))
-    private var temporaryDisplayCountState by mutableIntStateOf(0)
+    // Translate keys along with a re-anchor so the visible page keeps the same
+    // composition, image request and timer even if its numeric position changes.
+    private var keyOffset by mutableIntStateOf(0)
+
+    internal fun pageKey(page: Int): Int = page + keyOffset
 
     // The generation this controller has adopted. While it matches the live one,
     // item() reads live data and the window keeps recording; when a refresh lands
     // the window is served frozen until the idle re-anchor adopts the new data.
     private var adoptedGeneration by mutableIntStateOf(data.generation)
+    internal val refreshPending get() = data.generation != adoptedGeneration
 
     // Pre-refresh content of the visible window (current page ± 1), recorded
     // continuously while the generation is stable.
     private var frozenWindow: Map<Int, Any> = emptyMap()
 
     private val anchorWait = AnchorWaitState()
-    private val reconcileSignal = PagerReconcileSignal()
 
     init {
         // PagerState starts at page 0. Capture it synchronously so a sync that
@@ -62,7 +62,7 @@ class FinitePagerCountController internal constructor(
 
     /** The page count the pager should expose — NOT the live data.size. */
     val displayCount: Int
-        get() = maxOf(adoptedDisplayCountState, temporaryDisplayCountState)
+        get() = adoptedDisplayCountState
 
     /**
      * Content for [page]. While a refresh is pending (live generation differs
@@ -70,7 +70,7 @@ class FinitePagerCountController internal constructor(
      * content so the on-screen image can't change before the idle re-anchor.
      */
     fun item(page: Int): Any {
-        if (data.generation != adoptedGeneration) {
+        if (refreshPending) {
             frozenWindow[page]?.let { return it }
         }
         return data[page]
@@ -88,7 +88,6 @@ class FinitePagerCountController internal constructor(
                 data.size,
                 pagerState.currentPage,
                 pagerState.isScrollInProgress,
-                reconcileSignal.retryRevision,
             )
         }.collect { reconcile(pagerState) }
     }
@@ -110,8 +109,6 @@ class FinitePagerCountController internal constructor(
         // nobody.
         val live = data.size
         if (live <= 0) {
-            adoptedDisplayCountState = displayCount
-            temporaryDisplayCountState = 0
             adoptedGeneration = liveGeneration
             frozenWindow = emptyMap()
             anchorWait.onAdoptionResult(adopted = true)
@@ -121,13 +118,11 @@ class FinitePagerCountController internal constructor(
         // the visuals stable.
         if (scrolling) return
 
-        // Identity re-anchor: prefer the shown item's index in the refreshed data
-        // (loaded pages first, then the stable-key store lookup), falling back to
-        // the position-preserving modulo.
+        // When the shown photo was deleted, follow its old playback order.
         val shown = frozenWindow[page] ?: shownItem()
         var resolvedIndex = shown?.let { data.indexOfLoaded(it) }
         if (resolvedIndex == null && shown != null) {
-            val located = data.locate(shown)
+            val located = data.locate(shown) ?: data.successorOf(shown)
             // Re-validate after the suspension: a newer refresh may have landed,
             // or the user may have moved the pager while the DB lookup ran.
             // Acting on the stale plan would scroll/unfreeze against the wrong
@@ -142,10 +137,7 @@ class FinitePagerCountController internal constructor(
                 if (data.peekLoaded(located) == null) {
                     // The item's page isn't loaded: STAY FROZEN until it arrives
                     // (every finished load attempt — success, empty or failure —
-                    // bumps that page's own attempt revision). Random sessions
-                    // especially must wait: the DB ordinal is the PRE-shuffle
-                    // position, and only the in-memory stable-key search finds the
-                    // item's real slot within the shuffled page.
+                    // bumps that page's own attempt revision).
                     val targetAttempt = data.pageAttemptRevision(located)
                     if (anchorWait.shouldWait(
                             generation = liveGeneration,
@@ -163,53 +155,19 @@ class FinitePagerCountController internal constructor(
                     // positional snap; the image fills in if the page later loads.
                     resolvedIndex = located
                 } else {
-                    // Page arrived (possibly between the top search and here):
-                    // re-find by stable key for the exact post-shuffle slot.
+                    // The page may have arrived while the lookup was running.
                     resolvedIndex = data.indexOfLoaded(shown) ?: located
                 }
             }
-            // located == null: media gone from the refreshed data -> positional.
         }
         val target = (resolvedIndex ?: (page % live)).coerceIn(0, live - 1)
-        val plan = AnchorSnapPlan(
-            plannedGeneration = liveGeneration,
-            originPage = page,
-            targetPage = target,
-            shownItem = shown,
-        )
-        // Both endpoints render the captured G1 item even if G2 changes live data
-        // during scrollToPage. For growth expose only enough temporary count to
-        // address the destination; this is not an adopted count.
-        frozenWindow = plan.withTemporaryPins(frozenWindow)
-        if (target >= displayCount) {
-            temporaryDisplayCountState = target + 1
+        // Publish the new keys, count and target together for the next measure.
+        // No suspending scroll may render an intermediate page with a new key.
+        if (target != page) {
+            keyOffset += page - target
+            pagerState.requestScrollToPage(target)
         }
-
-        val mutationCompleted = if (target == page) {
-            true
-        } else {
-            runPagerMutation { pagerState.scrollToPage(target) }
-        }
-        if (!mutationCompleted) reconcileSignal.requestRetry()
-        if (!plan.canAdopt(
-                mutationCompleted = mutationCompleted,
-                currentGeneration = data.generation,
-                currentPage = pagerState.currentPage,
-                isScrollInProgress = pagerState.isScrollInProgress,
-            )
-        ) {
-            anchorWait.onAdoptionResult(adopted = false)
-            // If cancellation left us inside the committed range, the temporary
-            // growth is no longer needed. Otherwise retain it together with the
-            // destination pin so PagerState cannot clamp a half-completed snap.
-            if (pagerState.currentPage < adoptedDisplayCountState) {
-                temporaryDisplayCountState = 0
-            }
-            return
-        }
-
         adoptedDisplayCountState = live
-        temporaryDisplayCountState = 0
         adoptedGeneration = liveGeneration
         frozenWindow = captureWindow(target, preservePreviousPins = false)
         anchorWait.onAdoptionResult(adopted = true)

@@ -7,6 +7,7 @@ import com.alpha.showcase.common.networkfile.storage.remote.WebDav
 import com.alpha.showcase.common.networkfile.util.RConfig
 import com.alpha.showcase.common.utils.decodeUrlPath
 import com.alpha.showcase.common.utils.getExtension
+import kotlinx.coroutines.CancellationException
 
 class NativeWebdavSourceRepo : SourceRepository<WebDav, NetworkFile>,
     FileDirSource<WebDav, NetworkFile>,
@@ -20,7 +21,9 @@ class NativeWebdavSourceRepo : SourceRepository<WebDav, NetworkFile>,
     // so they stay relative to the configured URL rather than being raw server hrefs.
     override suspend fun getFileDirItems(remoteApi: WebDav): Result<List<NetworkFile>> {
         return try {
-            val contents = createClient(remoteApi).listFiles(webDavServerPath(remoteApi.url, remoteApi.path))
+            val contents = createClient(remoteApi).use {
+                it.listFiles(webDavServerPath(remoteApi.url, remoteApi.path))
+            }
             val resultList = contents.map { file ->
                 NetworkFile(
                     remoteApi,
@@ -33,9 +36,10 @@ class NativeWebdavSourceRepo : SourceRepository<WebDav, NetworkFile>,
                 )
             }
             Result.success(resultList)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(Exception(e.message, e))
+            Result.failure(e)
         }
     }
 
@@ -82,7 +86,8 @@ class NativeWebdavSourceRepo : SourceRepository<WebDav, NetworkFile>,
                 file.isDirectory,
                 file.contentLength,
                 file.contentType.ifBlank { file.name.getExtension() },
-                file.lastModified.ifBlank { file.creationDate }
+                file.lastModified.ifBlank { file.creationDate },
+                extra = file.eTag.takeIf { it.isNotBlank() }?.let { mapOf("etag" to it) },
             )
         }
 
@@ -97,49 +102,51 @@ class NativeWebdavSourceRepo : SourceRepository<WebDav, NetworkFile>,
         }
 
         return try {
-            val client = createClient(remoteApi)
-            if (!recursive) {
-                val contents = client.listFiles(webDavServerPath(remoteApi.url, remoteApi.path))
-                contents.forEach { content ->
-                    val normalized = normalizePath(content.path)
-                    if (isSamePath(normalized, rootPath)) {
-                        return@forEach
-                    }
-                    pushIfMatched(mapToNetworkFile(content))
-                }
-            } else {
-                val pendingDirs = ArrayDeque<String>()
-                val visited = mutableSetOf<String>()
-                pendingDirs.add(rootPath)
-
-                while (pendingDirs.isNotEmpty()) {
-                    val currentPath = normalizeDirectoryPath(pendingDirs.removeLast())
-                    if (!visited.add(currentPath)) {
-                        continue
-                    }
-
-                    val resources = client.listFiles(currentPath)
-                    resources.forEach { resource ->
-                        val normalized = normalizePath(resource.path)
-                        if (isSamePath(normalized, currentPath)) {
+            createClient(remoteApi).use { client ->
+                if (!recursive) {
+                    val contents = client.listFiles(webDavServerPath(remoteApi.url, remoteApi.path))
+                    contents.forEach { content ->
+                        val normalized = normalizePath(content.path)
+                        if (isSamePath(normalized, rootPath)) {
                             return@forEach
                         }
+                        pushIfMatched(mapToNetworkFile(content))
+                    }
+                } else {
+                    val pendingDirs = ArrayDeque<String>()
+                    val visited = mutableSetOf<String>()
+                    pendingDirs.add(rootPath)
 
-                        if (resource.isDirectory) {
-                            pendingDirs.add(normalizeDirectoryPath(normalized))
-                            return@forEach
+                    while (pendingDirs.isNotEmpty()) {
+                        val currentPath = normalizeDirectoryPath(pendingDirs.removeLast())
+                        if (!visited.add(currentPath)) {
+                            continue
                         }
 
-                        pushIfMatched(mapToNetworkFile(resource))
+                        val resources = client.listFiles(currentPath)
+                        resources.forEach { resource ->
+                            val normalized = normalizePath(resource.path)
+                            if (isSamePath(normalized, currentPath)) {
+                                return@forEach
+                            }
+
+                            if (resource.isDirectory) {
+                                pendingDirs.add(normalizeDirectoryPath(normalized))
+                                return@forEach
+                            }
+
+                            pushIfMatched(mapToNetworkFile(resource))
+                        }
                     }
                 }
             }
 
             flushBuffer()
             Result.success(emitted)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(Exception(e.message ?: "WebDAV stream failed", e))
+            Result.failure(e)
         }
     }
 

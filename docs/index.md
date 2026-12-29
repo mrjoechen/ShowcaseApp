@@ -90,7 +90,11 @@ Developers can find the Kotlin Multiplatform AI module in the repository: [AI mo
 
 ## Make it yours
 
-Manage your sources and set up each display style with its own playback interval, image fitting and layout. Sort photos, include subfolders, refresh sources automatically, and open playback in full screen to suit your photo frame.
+Manage your sources and set up each display style with its own playback interval, image fitting and layout. You can sort photos, include subfolders and open playback in full screen.
+
+Under **Source preference → Auto-refresh source content**, choose how often to check for changes during playback. Options are every 1, 3, 6, 12 or 24 hours, or **Off** (the default). Photos added to a WebDAV or SMB folder join the playlist in your chosen order at the next check. In shuffle mode, new photos join the current playlist without changing the relative order of the existing photos. If the current photo is removed, playback continues with the next remaining photo in the previous order, wrapping around at the end. Checks stop when you leave playback.
+
+If the connection drops or a folder cannot be read, playback keeps the current playlist until the next complete scan succeeds. Photos that aren’t cached on your device may be unavailable while you’re offline.
 
 ## Where the idea came from
 

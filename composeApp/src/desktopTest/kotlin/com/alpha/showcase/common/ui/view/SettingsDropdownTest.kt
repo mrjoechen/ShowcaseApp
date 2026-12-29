@@ -24,13 +24,36 @@ import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.alpha.showcase.common.ui.settings.SourcePreferenceItem
+import com.alpha.showcase.common.ui.settings.SourcePreferenceView
 import kotlinx.coroutines.test.runTest
+import org.jetbrains.compose.resources.stringResource
+import showcaseapp.composeapp.generated.resources.Res
+import showcaseapp.composeapp.generated.resources._off
+import showcaseapp.composeapp.generated.resources.auto_refresh_source_content
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
 class SettingsDropdownTest {
+    @Test fun sourceRefreshStartsOffAndReportsHours() = runDesktopComposeUiTest {
+        var selected: Pair<String, Any>? = null
+        lateinit var title: String
+        lateinit var off: String
+        setContent {
+            title = stringResource(Res.string.auto_refresh_source_content)
+            off = stringResource(Res.string._off)
+            MaterialTheme {
+                SourcePreferenceView { key, value -> selected = key to value }
+            }
+        }
+        onNodeWithText(off).assertIsDisplayed()
+        onNodeWithText(title).performClick()
+        onNodeWithText("24", substring = true).performScrollTo().performClick()
+        runOnIdle { assertEquals(SourcePreferenceItem.AutoRefresh to 24, selected) }
+    }
+
     @OptIn(InternalComposeUiApi::class)
     @Test fun settingsChoiceHandlesAnUnboundedPopupScene() = runTest {
         val frameRecomposer = FrameRecomposer(coroutineContext)

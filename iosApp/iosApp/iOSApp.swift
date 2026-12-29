@@ -230,13 +230,20 @@ private func handleListDirectory(_ request: SMBBridgeRequest) throws -> SMBBridg
     let entries = try session.lock.withLock {
         try ensureConnectedShare(session, share: share)
 
-        let fileValues: [Any] = try awaitSession(session) {
+        let fileValues = try awaitSession(session) {
             try await session.client.listDirectory(path: normalizedDirectoryPath)
         }
 
-        return fileValues
-            .map(extractEntry)
-            .filter { !$0.name.isEmpty }
+        // The Kotlin listing validator rejects malformed entries. Dropping them here
+        // would publish an incomplete scan as a successful directory listing.
+        return fileValues.map { file in
+            SMBBridgeEntry(
+                name: file.name,
+                isDirectory: file.isDirectory,
+                size: Int64(clamping: file.size),
+                lastWriteTimeMillis: Int64(file.lastWriteTime.timeIntervalSince1970 * 1000)
+            )
+        }
     }
 
     return .success(entries: entries)
@@ -443,104 +450,6 @@ private func extractShare(_ value: Any) -> SMBBridgeShare? {
     }
 
     return SMBBridgeShare(name: name)
-}
-
-private func extractEntry(_ value: Any) -> SMBBridgeEntry {
-    if let file = value as? File {
-        return SMBBridgeEntry(
-            name: file.name,
-            isDirectory: file.isDirectory,
-            size: Int64(clamping: file.size),
-            lastWriteTimeMillis: Int64(file.lastWriteTime.timeIntervalSince1970 * 1000)
-        )
-    }
-
-    var name = ""
-    var isDirectory = false
-    var size: Int64 = 0
-    var lastWriteTimeMillis: Int64 = 0
-
-    let mirror = Mirror(reflecting: value)
-    for child in mirror.children {
-        guard let label = child.label else { continue }
-
-        switch label {
-        case "name":
-            if let text = child.value as? String {
-                name = text
-            }
-        case "isDirectory", "directory":
-            isDirectory = parseBool(child.value) ?? isDirectory
-        case "type":
-            if let typeText = child.value as? String {
-                isDirectory = typeText.uppercased().contains("DIRECTORY")
-            }
-        case "size", "fileSize":
-            size = parseInt64(child.value) ?? size
-        case "fileStat":
-            if let fileStat = child.value as? FileStat {
-                isDirectory = fileStat.isDirectory
-                size = Int64(clamping: fileStat.size)
-                lastWriteTimeMillis = Int64(fileStat.lastWriteTime.timeIntervalSince1970 * 1000)
-            }
-        case "lastWriteTime", "lastModified", "modificationDate", "updatedAt", "createTime":
-            if let date = child.value as? Date {
-                lastWriteTimeMillis = Int64(date.timeIntervalSince1970 * 1000)
-            } else if let millis = parseInt64(child.value) {
-                lastWriteTimeMillis = millis
-            }
-        default:
-            continue
-        }
-    }
-
-    return SMBBridgeEntry(
-        name: name,
-        isDirectory: isDirectory,
-        size: size,
-        lastWriteTimeMillis: lastWriteTimeMillis
-    )
-}
-
-private func parseBool(_ value: Any) -> Bool? {
-    if let boolValue = value as? Bool {
-        return boolValue
-    }
-    if let numberValue = value as? NSNumber {
-        return numberValue.boolValue
-    }
-    return nil
-}
-
-private func parseInt64(_ value: Any) -> Int64? {
-    switch value {
-    case let intValue as Int:
-        return Int64(intValue)
-    case let int8Value as Int8:
-        return Int64(int8Value)
-    case let int16Value as Int16:
-        return Int64(int16Value)
-    case let int32Value as Int32:
-        return Int64(int32Value)
-    case let int64Value as Int64:
-        return int64Value
-    case let uintValue as UInt:
-        return Int64(uintValue)
-    case let uint8Value as UInt8:
-        return Int64(uint8Value)
-    case let uint16Value as UInt16:
-        return Int64(uint16Value)
-    case let uint32Value as UInt32:
-        return Int64(uint32Value)
-    case let uint64Value as UInt64:
-        return Int64(clamping: uint64Value)
-    case let numberValue as NSNumber:
-        return numberValue.int64Value
-    case let stringValue as String:
-        return Int64(stringValue)
-    default:
-        return nil
-    }
 }
 
 private func encodeBridgeResponse(_ response: SMBBridgeResponse) -> UnsafeMutablePointer<CChar>? {

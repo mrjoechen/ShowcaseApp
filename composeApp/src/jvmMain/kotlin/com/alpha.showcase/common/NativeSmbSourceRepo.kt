@@ -3,9 +3,13 @@ package com.alpha.showcase.common
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Smb
 import com.alpha.showcase.common.networkfile.util.RConfig
+import com.alpha.showcase.common.repo.SmbDirectoryEntry
 import com.alpha.showcase.common.repo.SmbSourceRepo
+import com.alpha.showcase.common.repo.streamSmbDirectory
+import com.alpha.showcase.common.repo.checkSmbEntryName
 import com.alpha.showcase.common.utils.getMimeType
 import com.hierynomus.smbj.SMBClient
+import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
@@ -13,12 +17,19 @@ import com.hierynomus.smbj.share.DiskShare
 import com.rapid7.client.dcerpc.mssrvs.ServerService
 import com.rapid7.client.dcerpc.transport.RPCTransport
 import com.rapid7.client.dcerpc.transport.SMBTransportFactories
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.TimeUnit
 
-class NativeSmbSourceRepo : SmbSourceRepo {
+class NativeSmbSourceRepo(
+    private val smbClientFactory: (SmbConfig) -> SMBClient = { SMBClient(it) },
+) : SmbSourceRepo {
 
     private var smbClient: SMBClient? = null
     private var connection: Connection? = null
@@ -52,23 +63,31 @@ class NativeSmbSourceRepo : SmbSourceRepo {
         batchSize: Int,
         onBatch: suspend (List<NetworkFile>) -> Unit
     ): Result<Long> {
-        val safeBatchSize = batchSize.coerceAtLeast(1)
         return try {
             initConnection(remoteApi, 15000)
             val total = withContext(Dispatchers.IO) {
                 withTimeout(30000) {
-                    if (recursive) {
-                        streamFilesRecursively(remoteApi, filter, safeBatchSize, onBatch)
+                    val shareName = extractShareNameFromPath(remoteApi.path)
+                    if (shareName.isBlank()) {
+                        // A server root exposes shares, not media files.
+                        if (!recursive) listFilesAndDirs(remoteApi)
+                        0L
                     } else {
-                        streamFilesInCurrentDirectory(remoteApi, filter, safeBatchSize, onBatch)
+                        streamSmbDirectory(
+                            remoteApi, shareName, getPathWithoutShare(remoteApi.path),
+                            recursive, filter, batchSize, onBatch, ::listDirectory,
+                        )
                     }
                 }
             }
 
             Result.success(total)
         } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
             e.printStackTrace()
             Result.failure(Exception("SMB operation timed out"))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             Result.failure(e)
@@ -77,42 +96,26 @@ class NativeSmbSourceRepo : SmbSourceRepo {
         }
     }
 
-    private suspend fun streamFilesInCurrentDirectory(
-        remoteApi: Smb,
-        filter: ((NetworkFile) -> Boolean)?,
-        batchSize: Int,
-        onBatch: suspend (List<NetworkFile>) -> Unit
-    ): Long {
-        val buffer = ArrayList<NetworkFile>(batchSize)
-        var emitted = 0L
-
-        listFilesAndDirs(remoteApi)
-            .asSequence()
-            .filter { !it.isDirectory }
-            .forEach { file ->
-                if (filter?.invoke(file) == false) {
-                    return@forEach
-                }
-                buffer.add(file)
-                if (buffer.size >= batchSize) {
-                    onBatch(buffer.toList())
-                    emitted += buffer.size
-                    buffer.clear()
-                }
-            }
-
-        if (buffer.isNotEmpty()) {
-            onBatch(buffer.toList())
-            emitted += buffer.size
-        }
-
-        return emitted
-    }
+    private fun listDirectory(path: String): Iterable<SmbDirectoryEntry> =
+        checkNotNull(share).list(path).asSequence().map { file ->
+            checkSmbEntryName(file.fileName)
+            SmbDirectoryEntry(
+                name = file.fileName,
+                isDirectory = file.fileAttributes.toInt() and 0x10 != 0,
+                size = file.endOfFile,
+                lastWriteTimeMillis = file.lastWriteTime.toEpochMillis(),
+            )
+        }.asIterable()
 
     private suspend fun initConnection(remoteApi: Smb, timeout: Long = 15000) {
         withContext(Dispatchers.IO) {
             withTimeout(timeout) {
-                smbClient = SMBClient()
+                // SMBJ uses blocking reads, which a coroutine timeout alone cannot interrupt.
+                val config = SmbConfig.builder()
+                    .withTimeout(30, TimeUnit.SECONDS)
+                    .withSoTimeout(30, TimeUnit.SECONDS)
+                    .build()
+                smbClient = smbClientFactory(config)
                 connection = smbClient!!.connect(remoteApi.host, remoteApi.port)
                 val authContext = AuthenticationContext(
                     remoteApi.user,
@@ -180,32 +183,19 @@ class NativeSmbSourceRepo : SmbSourceRepo {
                         )
                     }
                 } else {
-                    val fileInfos = share!!.list(directoryPath)
-                    val files = mutableListOf<NetworkFile>()
-
-                    for (fileInfo in fileInfos) {
-                        if (fileInfo.fileName == "." || fileInfo.fileName == "..") continue
-
-                        val isDirectory = fileInfo.fileAttributes.toInt() and 0x10 != 0
-                        val fullPath = if (directoryPath.isEmpty()) {
-                            fileInfo.fileName
-                        } else {
-                            "$directoryPath/${fileInfo.fileName}"
-                        }
-
-                        val networkFile = NetworkFile(
+                    listDirectory(directoryPath).mapNotNull { entry ->
+                        if (entry.name == "." || entry.name == "..") return@mapNotNull null
+                        val fullPath = if (directoryPath.isEmpty()) entry.name else "$directoryPath/${entry.name}"
+                        NetworkFile(
                             remoteApi,
-                            if (isDirectory) "$shareName/$fullPath" else "smb://${remoteApi.host}:${remoteApi.port}/$shareName/$fullPath",
-                            fileInfo.fileName,
-                            isDirectory,
-                            fileInfo.endOfFile,
-                            getMimeType(fileInfo.fileName),
-                            fileInfo.lastWriteTime.toEpochMillis().toString()
+                            if (entry.isDirectory) "$shareName/$fullPath" else "smb://${remoteApi.host}:${remoteApi.port}/$shareName/$fullPath",
+                            entry.name,
+                            entry.isDirectory,
+                            entry.size,
+                            getMimeType(entry.name),
+                            entry.lastWriteTimeMillis.toString(),
                         )
-
-                        files.add(networkFile)
                     }
-                    files
                 }
             }
 
@@ -215,83 +205,19 @@ class NativeSmbSourceRepo : SmbSourceRepo {
         }
     }
 
-    private suspend fun streamFilesRecursively(
-        remoteApi: Smb,
-        filter: ((NetworkFile) -> Boolean)?,
-        batchSize: Int,
-        onBatch: suspend (List<NetworkFile>) -> Unit
-    ): Long {
-        val shareName = extractShareNameFromPath(remoteApi.path)
-        val directoryPath = getPathWithoutShare(remoteApi.path)
-        if (shareName.isBlank()) {
-            return 0L
-        }
-
-        val buffer = ArrayList<NetworkFile>(batchSize)
-        val pendingDirs = ArrayDeque<String>()
-        pendingDirs.add(directoryPath)
-        var emitted = 0L
-
-        while (pendingDirs.isNotEmpty()) {
-            val currentDirectory = pendingDirs.removeLast()
-            val fileInfos = share!!.list(currentDirectory)
-            for (fileInfo in fileInfos) {
-                if (fileInfo.fileName == "." || fileInfo.fileName == "..") continue
-
-                val isDirectory = fileInfo.fileAttributes.toInt() and 0x10 != 0
-                val fullPath = if (currentDirectory.isEmpty()) {
-                    fileInfo.fileName
-                } else {
-                    "$currentDirectory/${fileInfo.fileName}"
-                }
-
-                if (isDirectory) {
-                    pendingDirs.add(fullPath)
-                    continue
-                }
-
-                val networkFile = NetworkFile(
-                    remoteApi,
-                    "smb://${remoteApi.host}:${remoteApi.port}/$shareName/$fullPath",
-                    fileInfo.fileName,
-                    false,
-                    fileInfo.endOfFile,
-                    getMimeType(fileInfo.fileName),
-                    fileInfo.lastWriteTime.toEpochMillis().toString()
-                )
-
-                if (filter?.invoke(networkFile) == false) {
-                    continue
-                }
-
-                buffer.add(networkFile)
-                if (buffer.size >= batchSize) {
-                    onBatch(buffer.toList())
-                    emitted += buffer.size
-                    buffer.clear()
-                }
-            }
-        }
-
-        if (buffer.isNotEmpty()) {
-            onBatch(buffer.toList())
-            emitted += buffer.size
-        }
-
-        return emitted
-    }
-
     private suspend fun closeConnection() {
-
         try {
-            withContext(Dispatchers.IO) {
-                share?.close()
-                session?.close()
-                connection?.close()
-                smbClient?.close()
+            withContext(NonCancellable + Dispatchers.IO) {
+                // Disconnecting a share can fail after a network outage. Still release
+                // the underlying transport and client before the next refresh.
+                for (resource in listOfNotNull<AutoCloseable>(share, session, connection, smbClient)) {
+                    try {
+                        resource.close()
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         } finally {
             share = null
             session = null
@@ -311,8 +237,11 @@ class NativeSmbSourceRepo : SmbSourceRepo {
             }
             Result.success(files)
         } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
             e.printStackTrace()
             Result.failure(Exception("SMB directory listing timed out"))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             Result.failure(e)

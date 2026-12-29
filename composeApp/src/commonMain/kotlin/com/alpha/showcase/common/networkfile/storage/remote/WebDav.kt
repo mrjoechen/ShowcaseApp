@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalTime::class)
+@file:OptIn(ExperimentalTime::class, ExperimentalSerializationApi::class)
 
 package com.alpha.showcase.common.networkfile.storage.remote
 
@@ -8,6 +8,8 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import io.ktor.http.set
 import kotlin.time.Clock
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import randomUUID
@@ -24,6 +26,8 @@ data class WebDav(
   override val path: String = "/",
   override val isCrypt: Boolean = false,
   override val description: String = "",
+  // Keep the serialized cache key stable even within the creation millisecond.
+  @EncodeDefault
   override val addTime: Long = Clock.System.now().toEpochMilliseconds(),
   override val lock: String = "",
   override val schema: String = "webdav"

@@ -115,16 +115,17 @@ internal fun rememberPagerImagePlaybackProgress(
     displayDurationMillis: Long,
     itemCount: Int,
     animationMillis: Int,
+    refreshPending: () -> Boolean = { false },
     stateForPage: (Int) -> MediaItemState,
 ): State<Float> = rememberImagePlaybackProgress(displayDurationMillis, owner = pagerState, current = {
     if (itemCount <= 1) ImagePlaybackFrame(Unit, ready = false, enabled = false)
     else {
         val page = pagerState.currentPage
         val media = stateForPage(page)
-        ImagePlaybackFrame(page to media, media.ready, paused = pagerState.isScrollInProgress,
+        ImagePlaybackFrame(media, media.ready, paused = pagerState.isScrollInProgress || refreshPending(),
             enabled = !media.data.isVideo())
     }
 }) {
-    val next = if (pagerState.canScrollForward) pagerState.currentPage + 1 else 0
+    val next = (pagerState.currentPage + 1).takeIf { it < pagerState.pageCount } ?: 0
     pagerState.animateScrollToPage(next, animationSpec = tween(animationMillis))
 }

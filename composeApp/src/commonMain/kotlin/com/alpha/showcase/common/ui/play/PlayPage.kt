@@ -27,7 +27,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -64,7 +66,7 @@ import com.alpha.showcase.common.ui.view.BackKeyHandler
 import com.alpha.showcase.common.ui.view.DataNotFoundAnim
 import com.alpha.showcase.common.ui.view.CircleLoadingIndicator
 import com.alpha.showcase.common.ui.vm.UiState
-import com.alpha.showcase.common.ui.vm.succeeded
+import com.alpha.showcase.common.utils.Log
 import com.alpha.showcase.common.utils.ToastUtil
 import getScreenFeature
 import getPlatform
@@ -76,12 +78,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import com.alpha.showcase.common.ui.view.ContainedLoadingIndicator
 import isIos
 import isIpad
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.hours
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import showcaseapp.composeapp.generated.resources.Res
@@ -91,6 +96,27 @@ import showcaseapp.composeapp.generated.resources.the_number_of_files_may_be_too
 
 const val LOADING_WARNING_TIME = 5000L
 const val DEFAULT_PERIOD = 5000L
+
+internal suspend fun runSourceRefreshLoop(
+    intervalHours: Int,
+    isVisible: () -> Boolean = { true },
+    refresh: suspend () -> Unit,
+) {
+    if (intervalHours <= 0) return
+    while (true) {
+        delay(intervalHours.hours)
+        // Keep the deadline across focus changes. If overdue, scan once on resume.
+        snapshotFlow(isVisible).first { it }
+        try {
+            refresh()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // A failed scan leaves the current playlist intact. Retry on the next tick.
+            Log.e("PlayPage", "Source refresh failed: ${failure::class.simpleName}")
+        }
+    }
+}
 
 private class PagingSessionLoadFailure(
     val originalFailure: Exception,
@@ -184,9 +210,14 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                 mutableStateOf(UiState.Loading)
             }
 
-            LaunchedEffect(remoteApi, settingsState) {
+            val settings = (settingsState as? UiState.Content)?.data
+            val supportVideo = settings != null && settings.supportVideo &&
+                supportsVideoForShowcaseMode(settings.showcaseMode)
+            val refreshHours by rememberUpdatedState(settings?.sourceRefreshIntervalHours ?: 0)
+            val visible by rememberUpdatedState(playbackVisible)
+            LaunchedEffect(remoteApi, settings?.recursiveDirContent, supportVideo, settings?.sortRule) {
                 pagingState = UiState.Loading
-                val settings = (settingsState as? UiState.Content)?.data ?: return@LaunchedEffect
+                if (settings == null) return@LaunchedEffect
 
                 if (remoteApi is com.alpha.showcase.common.networkfile.storage.remote.Local ||
                     remoteApi is com.alpha.showcase.common.networkfile.storage.remote.GallerySource) {
@@ -197,13 +228,30 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                     warningDelayMillis = LOADING_WARNING_TIME,
                     shouldWarn = remoteApi is RcloneRemoteApi,
                     load = { sessionScope ->
-                        PlayViewModel.getPagedImageFileInfo(
+                        suspend fun loadSource(forceRefresh: Boolean) = PlayViewModel.getPagedImageFileInfo(
                             remoteApi,
                             settings.recursiveDirContent,
-                            settings.supportVideo && supportsVideoForShowcaseMode(settings.showcaseMode),
+                            supportVideo,
                             settings.sortRule,
                             sessionScope,
+                            forceRefresh = forceRefresh,
                         )
+                        val initial = loadSource(forceRefresh = false)
+                        sessionScope.launch {
+                            snapshotFlow { refreshHours }.collectLatest { hours ->
+                                runSourceRefreshLoop(hours, isVisible = { visible }) {
+                                    val items = (pagingState as? UiState.Content)?.data
+                                    if (items != null) {
+                                        items.refreshSource()
+                                    } else {
+                                        // A source that was empty on entry may now have media.
+                                        val retry = loadSource(forceRefresh = true)
+                                        if (retry is UiState.Content) pagingState = retry
+                                    }
+                                }
+                            }
+                        }
+                        initial
                     },
                     onLoaded = { pagingState = it },
                     onWarning = {
@@ -224,8 +272,7 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
 
                     UiState.Loading -> ContainedLoadingIndicator()
                     is UiState.Content -> {
-                        if (pagingState.succeeded && settingsState.succeeded) {
-                            val settings = (settingsState as UiState.Content).data
+                        if (settings != null) {
                             if (it.data.size > 0) {
                                 MainPlayContentPage(it.data, settings)
                                 loadComplete = true

@@ -163,6 +163,7 @@ fun CircleRevealPager(interval: Long = DEFAULT_PERIOD, data: PagingPlayItems, fi
         val progressDuration = interval.takeIf { it > 0 } ?: DEFAULT_PERIOD
         val progress = rememberPagerImagePlaybackProgress(
             pagerState, interval, controller.displaySize, animationMillis = 2000,
+            refreshPending = { controller.refreshPending },
         ) { page -> mediaStates.get(page, controller.item(page), fitSize) }
         PlaybackProgressBar(
             elapsedMillis = { progress.value * progressDuration },

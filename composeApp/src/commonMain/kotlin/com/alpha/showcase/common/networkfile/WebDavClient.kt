@@ -3,7 +3,8 @@ package com.alpha.showcase.common.networkfile
 import io.github.aakira.napier.Napier
 import io.ktor.client.*
 import io.ktor.client.call.*
-import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logger
 import io.ktor.client.plugins.logging.Logging
@@ -11,11 +12,9 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import com.alpha.showcase.common.utils.decodeUrlPath
-import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.core.toByteArray
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import nl.adaptivity.xmlutil.ExperimentalXmlUtilApi
 import nl.adaptivity.xmlutil.XmlDeclMode
 import nl.adaptivity.xmlutil.core.XmlVersion
@@ -31,10 +30,11 @@ class WebDavClient(
     private val baseUrl: String,
     private val username: String,
     private val password: String
-) {
+) : AutoCloseable {
 
     private val client = HttpClient {
         expectSuccess = true
+        install(HttpTimeout)
         install(Logging) {
             // PROPFIND uses Basic auth; never expose credentials or full bodies in browser logs.
             level = LogLevel.INFO
@@ -49,19 +49,24 @@ class WebDavClient(
         }
     }
 
+    override fun close() = client.close()
+
     suspend fun listFiles(directory: String): List<WebDavFile> {
         val url = "$baseUrl${if (directory.startsWith("/")) directory else "/$directory"}"
         val response: HttpResponse = client.request(url) {
             method = HttpMethod("PROPFIND")
+            // Bound each listing independently. A stalled directory must not
+            // keep the refresh loop waiting forever for this scan to settle.
+            timeout { requestTimeoutMillis = 30_000L }
             headers {
                 append(HttpHeaders.Authorization, "Basic ${getAuthHeader()}")
                 append(HttpHeaders.Depth, "1")
-//                append(HttpHeaders.AccessControlAllowOrigin, "*")
             }
-//            contentType(ContentType.Application.Xml)
         }
-        val responseString = response.body<String>()
-        return parseWebDavResponse(responseString)
+        check(response.status.value == 207 || response.status == HttpStatusCode.OK) {
+            "Incomplete WebDAV listing (HTTP ${response.status.value})"
+        }
+        return parseWebDavResponse(directory, response.body<String>())
     }
 
     suspend fun downloadFile(filePath: String): ByteArray {
@@ -97,29 +102,69 @@ class WebDavClient(
     }
 
 
-    private fun parseWebDavResponse(responseBody: String): List<WebDavFile> {
+    private fun parseWebDavResponse(directory: String, responseBody: String): List<WebDavFile> {
         val multistatus = xml.decodeFromString(Multistatus.serializer(), responseBody)
-        val davFiles = multistatus.responses.map { response ->
-            //<D:href>/share/tv/</D:href>
-            val rawName = response.propstat.prop.displayname ?: (if (response.href.endsWith("/"))
-                response.href.dropLast(1).substringAfterLast('/')
-                    .removeSuffix("/")
-            else response.href.substringAfterLast('/').removeSuffix("/"))
+        // A depth-one listing of an empty directory still includes the directory
+        // itself. A bare multistatus cannot confirm that the folder was emptied.
+        check(multistatus.error == null) { "Incomplete WebDAV directory response" }
+        val self = decodeUrlPath(directory).trim('/')
+        var foundDirectory = false
+        val files = multistatus.responses.mapNotNull { response ->
+            val props = response.readableProperties()
+            val type = checkNotNull(props.firstNotNullOfOrNull { it.resourcetype }) {
+                "Missing WebDAV resource type"
+            }
+            val href = response.href.trim()
+            check(href.isNotEmpty()) { "Missing WebDAV resource path" }
+            val path = if (href.startsWith("https://", true) || href.startsWith("http://", true)) {
+                Url(href).encodedPath
+            } else href
+            val isDirectory = type.collection != null
+            val isSelf = decodeUrlPath(path).trim('/') == self
+            check(isDirectory || (!isSelf && !path.endsWith('/'))) { "Invalid WebDAV directory type" }
+            // The server may put the requested directory anywhere in the list.
+            if (isSelf) {
+                foundDirectory = true
+                return@mapNotNull null
+            }
+            val rawName = props.firstNotNullOfOrNull { it.displayname } ?: path.trimEnd('/').substringAfterLast('/')
             WebDavFile(
-                name = try { decodeUrlPath(rawName) } catch (_: Exception) { rawName },
-                path = response.href,
-                isDirectory = response.propstat.prop.resourcetype.collection != null,
-                lastModified = response.propstat.prop.getlastmodified ?: "",
-                creationDate = response.propstat.prop.creationdate ?: "",
-                contentLength = response.propstat.prop.getcontentlength?.toLongOrNull() ?: 0,
-                eTag = response.propstat.prop.getetag ?: "",
-                contentType = response.propstat.prop.getcontenttype ?: ""
+                name = decodeUrlPath(rawName),
+                path = path,
+                isDirectory = isDirectory,
+                lastModified = props.firstNotNullOfOrNull { it.getlastmodified }.orEmpty(),
+                creationDate = props.firstNotNullOfOrNull { it.creationdate }.orEmpty(),
+                contentLength = props.firstNotNullOfOrNull { it.getcontentlength }?.toLongOrNull() ?: 0,
+                eTag = props.firstNotNullOfOrNull { it.getetag }.orEmpty(),
+                contentType = props.firstNotNullOfOrNull { it.getcontenttype }.orEmpty()
             )
         }
-        val result = davFiles.toMutableList()
-        // webdav will return current path first, so Remove the first element（parent path）if it is a directory
-        if (result.size > 0 && result[0].isDirectory) result.removeAt(0)
-        return result
+        check(foundDirectory) { "Missing requested WebDAV directory" }
+        return files
+    }
+}
+
+private fun String.davStatusCode(): Int? =
+    trim().takeIf { it.startsWith("HTTP/") }
+        ?.substringAfter(' ', "")?.trimStart()?.substringBefore(' ')?.toIntOrNull()
+
+// HTTP 207 reports each resource separately. Validating every entry is essential
+// before any missing path may be interpreted as a deletion by the cache.
+private fun Response.readableProperties(): List<Prop> {
+    check(error == null && (status == null || status.davStatusCode() == 200)) {
+        "WebDAV resource unavailable"
+    }
+    return propstats.mapNotNull { part ->
+        when (part.status.davStatusCode()) {
+            200 -> part.prop
+            // Missing optional properties (e.g. ETag) are common. The resource
+            // type must still be available in a successful property group.
+            404 -> {
+                check(part.prop.resourcetype == null) { "WebDAV resource type unavailable" }
+                null
+            }
+            else -> error("Unreadable WebDAV resource properties")
+        }
     }
 }
 
@@ -127,7 +172,10 @@ class WebDavClient(
 @XmlSerialName("multistatus", "DAV:", "D")
 data class Multistatus(
     @XmlElement(true)
-    val responses: List<Response>
+    val responses: List<Response>,
+    @XmlElement
+    @XmlSerialName("error", "DAV:", "D")
+    val error: Unit? = null,
 )
 
 @Serializable
@@ -136,8 +184,14 @@ data class Response(
     @XmlElement
     @XmlSerialName("href", "DAV:", "D")
     val href: String,
-    @XmlSerialName("propstat", "DAV:", "D")
-    val propstat: Propstat
+    @XmlElement(true)
+    val propstats: List<Propstat> = emptyList(),
+    @XmlElement
+    @XmlSerialName("status", "DAV:", "D")
+    val status: String? = null,
+    @XmlElement
+    @XmlSerialName("error", "DAV:", "D")
+    val error: Unit? = null,
 )
 
 @Serializable
@@ -169,7 +223,7 @@ data class Prop(
     @XmlSerialName("creationdate", "DAV:", "D")
     val creationdate: String? = null,
     @XmlSerialName("resourcetype", "DAV:", "D")
-    val resourcetype: ResourceType,
+    val resourcetype: ResourceType? = null,
     @XmlElement
     @XmlSerialName("displayname", "DAV:", "D")
     val displayname: String? = null,

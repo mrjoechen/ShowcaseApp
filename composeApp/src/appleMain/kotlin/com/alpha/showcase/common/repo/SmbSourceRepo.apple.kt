@@ -5,6 +5,7 @@ import com.alpha.showcase.common.networkfile.storage.remote.Smb
 import com.alpha.showcase.common.smb.invokeRegisteredSmbBridge
 import com.alpha.showcase.common.networkfile.util.RConfig
 import com.alpha.showcase.common.utils.getMimeType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -48,80 +49,21 @@ private class IosSmbSourceRepo : SmbSourceRepo {
         batchSize: Int,
         onBatch: suspend (List<NetworkFile>) -> Unit
     ): Result<Long> = withContext(Dispatchers.Default) {
-        val safeBatchSize = batchSize.coerceAtLeast(1)
         val (shareName, directoryPath) = extractShareAndDirectory(remoteApi.path)
 
         if (shareName.isBlank()) {
             return@withContext Result.success(0L)
         }
 
-        val buffer = ArrayList<NetworkFile>(safeBatchSize)
-        var emitted = 0L
-
-        fun buildNetworkFile(relativePath: String, entry: BridgeEntry): NetworkFile {
-            val smbPath = "smb://${remoteApi.host}:${remoteApi.port}/$shareName/$relativePath"
-            return NetworkFile(
-                remote = remoteApi,
-                path = smbPath,
-                fileName = entry.name,
-                isDirectory = false,
-                size = entry.size,
-                mimeType = getMimeType(entry.name),
-                modTime = entry.lastWriteTimeMillis.toString(),
-            )
-        }
-
-        suspend fun flushBuffer() {
-            if (buffer.isEmpty()) return
-            onBatch(buffer.toList())
-            emitted += buffer.size
-            buffer.clear()
-        }
-
-        fun addFileIfMatched(relativePath: String, entry: BridgeEntry) {
-            if (entry.isDirectory) return
-            val networkFile = buildNetworkFile(relativePath, entry)
-            if (filter?.invoke(networkFile) == false) return
-            buffer.add(networkFile)
-        }
-
         return@withContext try {
-            withSession(remoteApi) { sessionId ->
-                if (!recursive) {
-                    listDirectory(sessionId, shareName, directoryPath).forEach { entry ->
-                        if (entry.name == "." || entry.name == "..") return@forEach
-                        val relativePath = joinPath(directoryPath, entry.name)
-                        addFileIfMatched(relativePath, entry)
-                        if (buffer.size >= safeBatchSize) {
-                            flushBuffer()
-                        }
-                    }
-                } else {
-                    val pending = ArrayDeque<String>()
-                    pending.add(directoryPath)
-
-                    while (pending.isNotEmpty()) {
-                        val currentDir = pending.removeLast()
-                        listDirectory(sessionId, shareName, currentDir).forEach { entry ->
-                            if (entry.name == "." || entry.name == "..") return@forEach
-
-                            val relativePath = joinPath(currentDir, entry.name)
-                            if (entry.isDirectory) {
-                                pending.add(relativePath)
-                                return@forEach
-                            }
-
-                            addFileIfMatched(relativePath, entry)
-                            if (buffer.size >= safeBatchSize) {
-                                flushBuffer()
-                            }
-                        }
-                    }
+            val count = withSession(remoteApi) { sessionId ->
+                streamSmbDirectory(remoteApi, shareName, directoryPath, recursive, filter, batchSize, onBatch) {
+                    listDirectory(sessionId, shareName, it)
                 }
             }
-
-            flushBuffer()
-            Result.success(emitted)
+            Result.success(count)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             Result.failure(e)
@@ -149,7 +91,7 @@ private class IosSmbSourceRepo : SmbSourceRepo {
                     listDirectory(sessionId, shareName, directoryPath)
                         .filterNot { it.name == "." || it.name == ".." }
                         .map { entry ->
-                            val relativePath = joinPath(directoryPath, entry.name)
+                            val relativePath = joinSmbPath(directoryPath, entry.name)
                             val fullPath = "$shareName/$relativePath"
                             val path = if (entry.isDirectory) {
                                 fullPath
@@ -171,6 +113,8 @@ private class IosSmbSourceRepo : SmbSourceRepo {
             }
 
             Result.success(files)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             Result.failure(e)
@@ -215,7 +159,7 @@ private class IosSmbSourceRepo : SmbSourceRepo {
         }
     }
 
-    private fun listShares(sessionId: String): List<BridgeShare> {
+    private fun listShares(sessionId: String): List<SmbBridgeShare> {
         val response = invokeBridge(
             BridgeRequest(
                 action = "listShares",
@@ -225,7 +169,7 @@ private class IosSmbSourceRepo : SmbSourceRepo {
         return response.shares
     }
 
-    private fun listDirectory(sessionId: String, share: String, path: String): List<BridgeEntry> {
+    private fun listDirectory(sessionId: String, share: String, path: String): List<SmbDirectoryEntry> {
         val response = invokeBridge(
             BridgeRequest(
                 action = "listDirectory",
@@ -234,13 +178,13 @@ private class IosSmbSourceRepo : SmbSourceRepo {
                 path = path,
             )
         )
-        return response.entries
+        return response.directoryEntries()
     }
 
-    private fun invokeBridge(request: BridgeRequest): BridgeResponse {
+    private fun invokeBridge(request: BridgeRequest): SmbBridgeResponse {
         val requestJson = bridgeJson.encodeToString(request)
         val responseJson = invokeRegisteredSmbBridge(requestJson)
-        val response = bridgeJson.decodeFromString<BridgeResponse>(responseJson)
+        val response = bridgeJson.decodeFromString<SmbBridgeResponse>(responseJson)
         if (!response.ok) {
             throw IllegalStateException(response.error ?: "SMB bridge request failed")
         }
@@ -266,12 +210,6 @@ private class IosSmbSourceRepo : SmbSourceRepo {
         val directory = normalized.substringAfter('/', "")
         return share to directory
     }
-
-    private fun joinPath(base: String, name: String): String {
-        if (base.isBlank()) return name
-        val normalizedBase = base.trim('/').ifBlank { return name }
-        return "$normalizedBase/$name"
-    }
 }
 
 @Serializable
@@ -284,26 +222,4 @@ private data class BridgeRequest(
     val sessionId: String? = null,
     val share: String? = null,
     val path: String? = null,
-)
-
-@Serializable
-private data class BridgeResponse(
-    val ok: Boolean,
-    val error: String? = null,
-    val sessionId: String? = null,
-    val shares: List<BridgeShare> = emptyList(),
-    val entries: List<BridgeEntry> = emptyList(),
-)
-
-@Serializable
-private data class BridgeShare(
-    val name: String,
-)
-
-@Serializable
-private data class BridgeEntry(
-    val name: String,
-    val isDirectory: Boolean,
-    val size: Long,
-    val lastWriteTimeMillis: Long,
 )

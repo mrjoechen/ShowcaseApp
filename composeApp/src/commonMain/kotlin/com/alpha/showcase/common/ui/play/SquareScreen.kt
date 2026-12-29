@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -25,9 +26,10 @@ import androidx.compose.ui.unit.dp
 import com.alpha.showcase.common.ui.settings.DisplayMode
 import com.alpha.showcase.common.ui.settings.Settings
 import com.alpha.showcase.common.ui.settings.getInterval
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -55,6 +57,8 @@ private data class SquareVisualConfig(
 
 private class SquareMotionController {
     var animationJob: Job? = null
+    var targetIndex = -1
+    var targetKey: Any? = null
 
     fun cancelAnimation() {
         animationJob?.cancel()
@@ -195,9 +199,11 @@ fun SquareScreen(
             canvasState.settle(index)
         }
 
-        fun startAnimationTo(index: Int): Job {
+        fun startAnimationTo(index: Int): Deferred<Unit> {
             motionController.cancelAnimation()
-            return coroutineScope.launch {
+            motionController.targetIndex = index
+            motionController.targetKey = pagingItems.gridKey(index)
+            return coroutineScope.async {
                 animateToIndex(index)
             }.also { motionController.animationJob = it }
         }
@@ -217,18 +223,36 @@ fun SquareScreen(
             startAnimationTo(targetIndex)
         }
 
-        LaunchedEffect(pagingItems, columnCount, horizontalStepPx, verticalStepPx) {
+        fun centerOn(focusedIndex: Int) {
             motionController.cancelAnimation()
-            val focusedIndex = canvasState.focusedIndex.coerceIn(0, itemCount - 1)
+            // The anchor observer can run before recomposition updates itemCount and bounds.
+            // scrollOffsetForIndex clamps against the live range.
             val target = SquareLayoutPolicy.scrollOffsetForIndex(
                 index = focusedIndex,
                 columnCount = columnCount,
-                itemCount = itemCount,
+                itemCount = pagingItems.size,
                 horizontalStep = horizontalStepPx,
                 verticalStep = verticalStepPx
             )
-            val clamped = SquareLayoutPolicy.clampScrollOffset(target.x, target.y, bounds)
-            canvasState.reset(clamped.x, clamped.y, focusedIndex)
+            canvasState.reset(target.x, target.y, focusedIndex)
+        }
+
+        val centerOnLatest by rememberUpdatedState(::centerOn)
+        LaunchedEffect(pagingItems) {
+            pagingItems.observeGridAnchor({ canvasState.focusedIndex }) { centerOnLatest(it) }
+        }
+        LaunchedEffect(pagingItems, columnCount, horizontalStepPx, verticalStepPx) {
+            // Keep the old index until observeGridAnchor finishes locating its successor.
+            centerOn(canvasState.focusedIndex)
+        }
+        LaunchedEffect(pagingItems, pagingItems.generation) {
+            // A removed target invalidates a pending animation even with the same column count.
+            val target = motionController.targetIndex
+            if (motionController.animationJob?.isActive == true &&
+                (target !in 0 until itemCount || pagingItems.gridKey(target) != motionController.targetKey)
+            ) {
+                centerOn(canvasState.focusedIndex)
+            }
         }
 
         LaunchedEffect(parentActive) {
@@ -237,8 +261,8 @@ fun SquareScreen(
 
         rememberImagePlaybackProgress(config.intervalMillis, current = {
             val index = canvasState.focusedIndex
-            val media = mediaStates.get(index, pagingItems[index], config.fitSize)
-            ImagePlaybackFrame(Triple(index, media, manualInteractionGeneration), media.ready,
+            val media = mediaStates.get(pagingItems.gridKey(index), pagingItems[index], config.fitSize)
+            ImagePlaybackFrame(media to manualInteractionGeneration, media.ready,
                 paused = dragging || motionController.animationJob?.isActive == true,
                 enabled = parentActive && itemCount > 1)
         }) {
@@ -252,7 +276,8 @@ fun SquareScreen(
             if (candidates.isNotEmpty()) {
                 val target = candidates[Random.nextInt(candidates.size)]
                 pagingItems.preload(target)
-                startAnimationTo(target).join()
+                // Let the timer restart if a refresh recenters the grid mid-transition.
+                startAnimationTo(target).await()
             }
         }
 

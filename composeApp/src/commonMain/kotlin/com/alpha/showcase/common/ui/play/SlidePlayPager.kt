@@ -72,6 +72,7 @@ fun SlideImagePager(
     countController.observeAndReconcile(pagerState)
   }
   val mediaStates = rememberMediaItemStateStore(fitSize)
+  fun media(page: Int) = mediaStates.get(countController.pageKey(page), countController.item(page), fitSize)
   val overlayConfig = MediaOverlayConfig.forStyle(SHOWCASE_MODE_SLIDE)
   val focusRequester = remember { FocusRequester() }
 
@@ -91,12 +92,12 @@ fun SlideImagePager(
     onInteraction = {
       showOpButton = true
       val page = pagerState.currentPage
-      mediaStates.get(page, countController.item(page), fitSize).interact(overlayConfig)
+      media(page).interact(overlayConfig)
     },
   ) {
     if (vertical) {
       VerticalPager(
-        state = pagerState, modifier = Modifier
+        state = pagerState, key = countController::pageKey, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
       ) { page ->
@@ -106,7 +107,7 @@ fun SlideImagePager(
         // any effects for both directions
         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
         PagerCard(pageOffset) {
-          val mediaState = mediaStates.get(page, countController.item(page), fitSize)
+          val mediaState = media(page)
           PagerItem(
             state = mediaState,
             active = page == pagerState.currentPage,
@@ -119,7 +120,7 @@ fun SlideImagePager(
       }
     } else {
       HorizontalPager(
-        state = pagerState, modifier = Modifier
+        state = pagerState, key = countController::pageKey, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
       ) { page ->
@@ -129,7 +130,7 @@ fun SlideImagePager(
         // any effects for both directions
         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
         PagerCard(pageOffset) {
-          val mediaState = mediaStates.get(page, countController.item(page), fitSize)
+          val mediaState = media(page)
           PagerItem(
             state = mediaState,
             active = page == pagerState.currentPage,
@@ -143,19 +144,20 @@ fun SlideImagePager(
 
 
     MediaOverlayTransition(
-        mediaStates.get(pagerState.currentPage, countController.item(pagerState.currentPage), fitSize),
+        media(pagerState.currentPage),
         SHOWCASE_MODE_SLIDE, showContentInfo,
         summaryVisible = !pagerState.isScrollInProgress,
     )
     val progressDuration = switchDuration.takeIf { it > 0 } ?: DEFAULT_PERIOD
     val progress = rememberPagerImagePlaybackProgress(
-        pagerState, switchDuration, pagingItems.size, animationMillis = 1500,
-    ) { page -> mediaStates.get(page, countController.item(page), fitSize) }
+        pagerState, switchDuration, countController.displayCount, animationMillis = 1500,
+        refreshPending = { countController.refreshPending },
+    ) { page -> media(page) }
     PlaybackProgressBar(
         elapsedMillis = { progress.value * progressDuration },
         durationMillis = progressDuration,
         visible = showProgress && !pagerState.isScrollInProgress
-            && pagingItems.size > 1 && !countController.item(pagerState.currentPage).isVideo(),
+            && countController.displayCount > 1 && !countController.item(pagerState.currentPage).isVideo(),
         modifier = Modifier.align(Alignment.BottomCenter),
     )
 

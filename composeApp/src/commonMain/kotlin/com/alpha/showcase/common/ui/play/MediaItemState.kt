@@ -87,13 +87,13 @@ fun rememberMediaItemState(data: Any, fitSize: Boolean = false): MediaItemState 
     }
 
 /** A page occurrence owns presentation state; equal media in another page loads independently. */
-private data class MediaPageKey(val page: Int, val data: Any)
+private data class MediaPageKey(val page: Any, val data: Any)
 
 /** Keeps each pager entry attached to its viewport overlay, including outgoing overlay fades. */
 internal class MediaItemStateStore(private val capacity: Int = 32) {
     init { require(capacity > 0) }
     private val entries = linkedMapOf<MediaPageKey, MediaItemState>()
-    fun get(page: Int, data: Any, fitSize: Boolean = false): MediaItemState {
+    fun get(page: Any, data: Any, fitSize: Boolean = false): MediaItemState {
         val key = MediaPageKey(page, data)
         val state = entries.remove(key) ?: MediaItemState(data, fitSize).also {
             it.onLastRelease = { trim() }

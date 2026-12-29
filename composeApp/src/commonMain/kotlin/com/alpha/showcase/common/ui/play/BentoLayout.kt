@@ -13,7 +13,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -165,22 +164,8 @@ fun BentoPlay(style: Int, interval: Long = DEFAULT_PERIOD, pagingItems: PagingPl
         }
     }
 
-    // Re-key on generation so a background-sync refresh re-samples from the fresh
-    // dataset instead of holding deleted/old items.
-    val generation = pagingItems.generation
-
-    // Track next index for sequential paged loading
-    var nextPagedIndex by remember(pagingItems, style, generation) { mutableIntStateOf(bentoStyle.items.size) }
-
-    val currentDisplay = remember(pagingItems, style, generation) {
-        val initialItems = pagingItems.getRange(0, bentoStyle.items.size.coerceAtMost(pagingItems.size))
-        val toMutableStateList = initialItems.toMutableStateList()
-        // Fill remaining slots if needed
-        while (toMutableStateList.size < bentoStyle.items.size && pagingItems.size > 0) {
-            toMutableStateList.add(pagingItems[Random.nextInt(pagingItems.size)])
-        }
-        toMutableStateList
-    }
+    val slots = rememberPlaybackSlots(pagingItems, bentoStyle.items.size)
+    val currentDisplay = slots.items
 
     val mediaStates = rememberMediaItemStateStore(false)
     if (pagingItems.size > 0){
@@ -197,21 +182,18 @@ fun BentoPlay(style: Int, interval: Long = DEFAULT_PERIOD, pagingItems: PagingPl
             }
         }
 
-        var nextFlipIndex by remember(pagingItems, style, generation) {
+        var nextFlipIndex by remember(pagingItems, style) {
             mutableIntStateOf(0)
         }
-        var replacementRound by remember(pagingItems, style, generation) { mutableIntStateOf(0) }
-        rememberImagePlaybackProgress(interval, owner = Triple(pagingItems, style, generation), current = {
+        rememberImagePlaybackProgress(interval, owner = slots, current = {
             val states = currentDisplay.mapIndexed { index, item -> mediaStates.get(index, item) }
-            ImagePlaybackFrame(replacementRound to states, states.all { it.ready },
+            ImagePlaybackFrame(slots.step to states, states.all { it.ready },
                 enabled = currentDisplay.isNotEmpty() && pagingItems.size > 0)
         }) {
             if (currentDisplay.isNotEmpty() && pagingItems.size > 0) {
                 // Visit every slot in array order, including after a load timeout.
-                currentDisplay[nextFlipIndex] = pagingItems[nextPagedIndex % pagingItems.size]
+                slots.advance(nextFlipIndex)
                 nextFlipIndex = (nextFlipIndex + 1) % currentDisplay.size
-                nextPagedIndex++
-                replacementRound++
             }
         }
     }else {

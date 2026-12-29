@@ -6,6 +6,8 @@ import androidx.room3.OnConflictStrategy
 import androidx.room3.Query
 import com.alpha.showcase.common.cache.entity.CachedItem
 
+data class CachedMediaChange(val path: String, val removed: Boolean, val modified: Boolean)
+
 // Every paged query below orders by (sort column, path): name/modified_time are
 // not unique (duplicate file names across folders, equal timestamps), so without
 // the unique `path` tiebreaker SQLite gives no stable total order and LIMIT/OFFSET
@@ -51,6 +53,38 @@ interface CachedItemDao {
         """
     )
     suspend fun getBySourceVersion(sourceType: String, sourceKey: String, syncVersion: Long): List<CachedItem>
+
+    /**
+     * Compare both generations in one SQLite snapshot. The unique source/path/version
+     * index finds the counterpart. Missing matches represent additions or removals.
+     * For modified pairs only emit the new side. Ignore cache timestamps and row ids.
+     */
+    @Query(
+        """
+        SELECT item.path, item.sync_version = :oldVersion AS removed, other.id IS NOT NULL AS modified
+        FROM cached_items AS item
+        LEFT JOIN cached_items AS other
+          ON other.source_type = item.source_type AND other.source_key = item.source_key
+         AND other.path = item.path
+         AND other.sync_version = CASE WHEN item.sync_version = :oldVersion THEN :newVersion ELSE :oldVersion END
+         AND other.is_directory = 0 AND other.media_kind BETWEEN 1 AND :maxMediaKind
+        WHERE item.source_type = :sourceType AND item.source_key = :sourceKey
+          AND item.sync_version IN (:oldVersion, :newVersion)
+          AND item.is_directory = 0 AND item.media_kind BETWEEN 1 AND :maxMediaKind
+          AND (other.id IS NULL OR (item.sync_version = :newVersion AND (
+               item.name != other.name OR item.size != other.size
+            OR item.mime_type != other.mime_type OR item.media_kind != other.media_kind
+            OR item.modified_time != other.modified_time OR item.metadata IS NOT other.metadata
+          )))
+        """
+    )
+    suspend fun mediaChanges(
+        sourceType: String,
+        sourceKey: String,
+        oldVersion: Long,
+        newVersion: Long,
+        maxMediaKind: Int,
+    ): List<CachedMediaChange>
 
     @Query(
         """
@@ -129,6 +163,30 @@ interface CachedItemDao {
         """
     )
     suspend fun hasAnyBySourceVersion(sourceType: String, sourceKey: String, syncVersion: Long): Boolean
+
+    @Query(
+        """
+        SELECT COALESCE(MAX(id), 0) FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey AND sync_version = :syncVersion
+        """
+    )
+    suspend fun snapshotMaxId(sourceType: String, sourceKey: String, syncVersion: Long): Long
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey AND sync_version = :syncVersion
+        AND is_directory = 0 AND media_kind BETWEEN 1 AND :maxMediaKind
+        AND id <= :snapshotMaxId
+        """
+    )
+    suspend fun countSnapshotMedia(
+        sourceType: String,
+        sourceKey: String,
+        syncVersion: Long,
+        maxMediaKind: Int,
+        snapshotMaxId: Long,
+    ): Int
 
     @Query(
         """
@@ -385,6 +443,52 @@ interface CachedItemDao {
         """
     )
     suspend fun getMediaPagedByDateDescVersion(sourceType: String, sourceKey: String, syncVersion: Long, limit: Int, offset: Int): List<CachedItem>
+
+    // Shuffle the entire generation before applying LIMIT and OFFSET. The same
+    // (rank, path) pair is used for locating an anchor across page boundaries.
+    @Query(
+        """
+        SELECT * FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey
+        AND sync_version = :syncVersion
+        AND is_directory = 0 AND media_kind BETWEEN 1 AND :maxMediaKind
+        AND (:snapshotMaxId IS NULL OR id <= :snapshotMaxId)
+        ORDER BY ((shuffle_key * :multiplier) & 2147483647), path
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getMediaPagedByShuffleVersion(
+        sourceType: String,
+        sourceKey: String,
+        syncVersion: Long,
+        maxMediaKind: Int,
+        multiplier: Long,
+        limit: Int,
+        offset: Int,
+        snapshotMaxId: Long?,
+    ): List<CachedItem>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey
+        AND sync_version = :syncVersion
+        AND is_directory = 0 AND media_kind BETWEEN 1 AND :maxMediaKind
+        AND (:snapshotMaxId IS NULL OR id <= :snapshotMaxId)
+        AND (((shuffle_key * :multiplier) & 2147483647), path)
+            < (((:shuffleKey * :multiplier) & 2147483647), :path)
+        """
+    )
+    suspend fun countMediaBeforeShuffleVersion(
+        sourceType: String,
+        sourceKey: String,
+        syncVersion: Long,
+        maxMediaKind: Int,
+        multiplier: Long,
+        shuffleKey: Int,
+        path: String,
+        snapshotMaxId: Long?,
+    ): Int
 
     // --- Stable-key ordinal lookup (re-anchor after a refresh) ---
     // A pager that must keep showing the SAME media across a refresh resolves the

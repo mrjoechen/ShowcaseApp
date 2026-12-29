@@ -15,12 +15,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
@@ -47,26 +44,8 @@ fun CalenderPlay(
     avoidImageSummary: Boolean = false,
 ) {
 
-    val currentShowIndex = remember {
-        mutableLongStateOf(0L)
-    }
-
-    val currentShow by remember(pagingItems) {
-        derivedStateOf {
-            pagingItems[currentShowIndex.value.toInt()]
-        }
-    }
-
-    // Keep the stored index aligned with the wrapped display index when the dataset shrinks.
-    LaunchedEffect(pagingItems) {
-        snapshotFlow { pagingItems.size }.collect { size ->
-            if (size > 0 && currentShowIndex.value >= size) {
-                currentShowIndex.value = currentShowIndex.value % size
-            }
-        }
-    }
-
-    val mediaState = rememberMediaItemState(currentShow, fitSize)
+    val slots = rememberPlaybackSlots(pagingItems)
+    val mediaState = rememberMediaItemState(slots.items.first(), fitSize)
     var imageDragging by remember { mutableStateOf(false) }
     val imageSwipe = Modifier.calendarImageSwipe(
         enabled = rememberPlaybackActive() && pagingItems.size > 1,
@@ -74,18 +53,18 @@ fun CalenderPlay(
         onStep = { direction ->
             val size = pagingItems.size
             if (size > 1) {
-                currentShowIndex.value = (currentShowIndex.value + direction + size) % size
+                slots.index = (slots.index + direction + size) % size
             }
         },
     )
     rememberImagePlaybackProgress(duration, current = {
         // This renderer cannot play videos; unsupported entries must also time out and advance.
-        ImagePlaybackFrame(currentShowIndex.value to mediaState, mediaState.ready,
+        ImagePlaybackFrame(slots.step to mediaState, mediaState.ready,
             paused = imageDragging,
             enabled = autoPlay && pagingItems.size > 1)
     }) {
         val size = pagingItems.size
-        if (size > 1) currentShowIndex.value = (currentShowIndex.value + 1) % size
+        if (size > 1) slots.advance()
     }
 
     BoxWithConstraints(
@@ -94,8 +73,8 @@ fun CalenderPlay(
             .playbackArrowKeys { direction ->
                 val size = pagingItems.size
                 if (size > 0) {
-                    currentShowIndex.value =
-                        (currentShowIndex.value + direction).coerceIn(0L, (size - 1).toLong())
+                    slots.index =
+                        (slots.index + direction).coerceIn(0, size - 1)
                 }
             },
     ) {

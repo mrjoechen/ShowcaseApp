@@ -52,6 +52,10 @@ private const val MIN_READY_COUNT = 50
 private const val EARLY_RETURN_POLL_INTERVAL_MS = 300L
 private const val EARLY_RETURN_TIMEOUT_MS = 30_000L
 
+// Odd multiplication permutes the 31-bit ranks modulo 2^31 without introducing
+// any new ties. Both operands stay under 2^31 so SQLite uses exact integers.
+private fun shuffleMultiplier(seed: Long): Long = (seed and Int.MAX_VALUE.toLong()) or 1L
+
 private class CacheSyncGenerationExhaustedException :
     IllegalStateException("Cache sync generation exhausted at Long.MAX_VALUE")
 
@@ -90,6 +94,14 @@ sealed class CacheSyncResult {
     data class Failed(val error: Throwable) : CacheSyncResult()
     /** No background sync was started (cache already fresh). */
     object AlreadyFresh : CacheSyncResult()
+}
+
+internal data class MediaDiff(
+    val added: Set<String> = emptySet(),
+    val removed: Set<String> = emptySet(),
+    val modified: Set<String> = emptySet(),
+) {
+    val isEmpty: Boolean get() = added.isEmpty() && removed.isEmpty() && modified.isEmpty()
 }
 
 /**
@@ -800,22 +812,20 @@ class NetworkFileCacheService(
             // partial rows that a later unversioned fallback would expose.
             withContext(NonCancellable) {
                 val failedAt = currentTimeMillis()
-                // Any complete committed generation outranks this run's partial
-                // rows. A committed-but-empty cache (a successful sync that found
-                // 0 items) may still yield to inserted partial rows so fetched data
-                // survives and the observer can pick it up.
+                // A failed directory scan cannot replace a previously confirmed
+                // listing, even an empty one. Other sources (e.g. paginated APIs)
+                // can still expose partial results over an empty cache.
                 val previousCommittedVersion = existingMetadata
                     ?.takeIf { it.hasDisplayableCache() }
                     ?.committedSyncVersion
                     ?: 0L
-                val previousCommittedHasRows = previousCommittedVersion > 0L &&
-                    itemDao.hasAnyBySourceVersion(
+                val keepPrevious = previousCommittedVersion > 0L &&
+                    (remoteApi is WebDav || remoteApi is Smb || itemDao.hasAnyBySourceVersion(
                         sourceType = sourceType,
                         sourceKey = sourceKey,
                         syncVersion = previousCommittedVersion,
-                    )
-                val thisRunHasRows = totalItems > 0
-                val shouldCommitPartialResult = thisRunHasRows && !previousCommittedHasRows
+                    ))
+                val shouldCommitPartialResult = totalItems > 0 && !keepPrevious
 
                 // Settle the DB in one transaction (rollback of this run's rows +
                 // metadata rewrite are all-or-nothing), but never let a failing
@@ -1469,6 +1479,28 @@ class NetworkFileCacheService(
             ?.committedSyncVersion
             ?.takeIf { it > 0 }
 
+    internal suspend fun mediaDiff(
+        sourceType: String,
+        sourceKey: String,
+        oldVersion: Long,
+        newVersion: Long,
+        supportVideo: Boolean,
+    ): MediaDiff {
+        if (oldVersion == newVersion) return MediaDiff()
+        val changes = itemDao.mediaChanges(sourceType, sourceKey, oldVersion, newVersion, if (supportVideo) 2 else 1)
+        val added = mutableSetOf<String>()
+        val removed = mutableSetOf<String>()
+        val modified = mutableSetOf<String>()
+        for (change in changes) {
+            when {
+                change.removed -> removed += change.path
+                change.modified -> modified += change.path
+                else -> added += change.path
+            }
+        }
+        return MediaDiff(added, removed, modified)
+    }
+
     /**
      * The CURRENT ordinal of the media at [path] under [syncVersion] and the
      * session's ordering, or null when the item no longer exists there (or isn't
@@ -1483,13 +1515,21 @@ class NetworkFileCacheService(
         syncVersion: Long,
         insertionOrder: Boolean,
         path: String,
+        shuffleSeed: Long? = null,
+        snapshotMaxId: Long? = null,
     ): Int? {
         val target = itemDao.getByPathVersion(sourceType, sourceKey, syncVersion, path) ?: return null
+        if (snapshotMaxId != null && target.id > snapshotMaxId) return null
         if (target.isDirectory) return null
         val maxMediaKind = if (supportVideo) 2 else 1
         if (target.mediaKind < 1 || target.mediaKind > maxMediaKind) return null
-        return if (insertionOrder) {
+        return if (insertionOrder && (shuffleSeed == null || snapshotMaxId == null)) {
             itemDao.countMediaBeforeIdVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.id)
+        } else if (shuffleSeed != null) {
+            itemDao.countMediaBeforeShuffleVersion(
+                sourceType, sourceKey, syncVersion, maxMediaKind, shuffleMultiplier(shuffleSeed),
+                target.shuffleKey, target.path, snapshotMaxId,
+            )
         } else when (sortRule) {
             2 -> itemDao.countMediaBeforeNameDescVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.name, target.path)
             3 -> itemDao.countMediaBeforeDateAscVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.modifiedTime, target.path)
@@ -1498,14 +1538,20 @@ class NetworkFileCacheService(
         }
     }
 
+    internal suspend fun snapshotMaxId(sourceType: String, sourceKey: String, syncVersion: Long): Long =
+        itemDao.snapshotMaxId(sourceType, sourceKey, syncVersion)
+
     suspend fun countMedia(
         sourceType: String,
         sourceKey: String,
         supportVideo: Boolean,
         syncVersion: Long? = null,
+        snapshotMaxId: Long? = null,
     ): Int {
         val pinnedVersion = syncVersion ?: return 0
-        return if (supportVideo) {
+        return if (snapshotMaxId != null) {
+            itemDao.countSnapshotMedia(sourceType, sourceKey, pinnedVersion, if (supportVideo) 2 else 1, snapshotMaxId)
+        } else if (supportVideo) {
             itemDao.countMediaBySourceVersion(sourceType, sourceKey, pinnedVersion)
         } else {
             itemDao.countImagesBySourceVersion(sourceType, sourceKey, pinnedVersion)
@@ -1514,7 +1560,9 @@ class NetworkFileCacheService(
 
     /**
      * Load a page of media files from the cache.
-     * sortRule: -1 or 0 = random/default (name asc), 1 = name asc, 2 = name desc, 3 = date asc, 4 = date desc
+     * [shuffleSeed] selects a stable global shuffle after the first snapshot, or
+     * within a first-sync window frozen by [snapshotMaxId] before counting rows.
+     * Otherwise sortRule 2 = name desc, 3 = date asc, 4 = date desc, default = name asc.
      * Reads require a concrete [syncVersion]. A null pin means no generation is
      * displayable yet and returns an empty page; it must never degrade into a
      * cross-generation query that can expose abandoned or in-flight rows.
@@ -1532,14 +1580,21 @@ class NetworkFileCacheService(
         limit: Int,
         syncVersion: Long? = null,
         insertionOrder: Boolean = false,
+        shuffleSeed: Long? = null,
+        snapshotMaxId: Long? = null,
     ): List<NetworkFile> {
         val pinnedVersion = syncVersion ?: return emptyList()
-        val items = if (insertionOrder) {
+        val items = if (insertionOrder && (shuffleSeed == null || snapshotMaxId == null)) {
             if (supportVideo) {
                 itemDao.getMediaPagedByIdAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
             } else {
                 itemDao.getImagesPagedByIdAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
             }
+        } else if (shuffleSeed != null) {
+            itemDao.getMediaPagedByShuffleVersion(
+                sourceType, sourceKey, pinnedVersion, if (supportVideo) 2 else 1,
+                shuffleMultiplier(shuffleSeed), limit, offset, snapshotMaxId,
+            )
         } else {
             if (supportVideo) {
                 when (sortRule) {

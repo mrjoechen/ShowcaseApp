@@ -495,7 +495,7 @@ fun ShowcaseSettings(
                     }
 
                     SourcePreferenceItem.AutoRefresh -> {
-                        settings.copy(autoRefresh = value as Boolean)
+                        settings.copy(autoRefreshHours = value as Int)
                     }
 
                     SourcePreferenceItem.AutoOpenLatestSource -> {

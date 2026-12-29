@@ -98,6 +98,7 @@ fun DuoFoldPager(
     PlaybackEffect(controller, mediaStates, interval) {
         while (isActive) {
             delay(100)
+            if (controller.refreshPending) continue
             if (data.size <= 1 || pager.isScrollInProgress) { elapsed = 0L; continue }
             // A lifecycle pause may interrupt an automatic turn part way through.
             if (abs(pager.currentPageOffsetFraction) > .0001f) {

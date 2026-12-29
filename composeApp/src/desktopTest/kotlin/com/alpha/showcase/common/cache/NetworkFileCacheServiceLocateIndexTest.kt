@@ -6,6 +6,10 @@ import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_IMAGE
 import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_OTHER
 import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_VIDEO
 import com.alpha.showcase.common.cache.entity.CachedItem
+import com.alpha.showcase.common.networkfile.storage.remote.RssSource
+import com.alpha.showcase.common.repo.CachedSourceInfo
+import com.alpha.showcase.common.repo.RepoManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -13,6 +17,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 
 /**
@@ -97,6 +102,100 @@ class NetworkFileCacheServiceLocateIndexTest {
                 3 -> dao.getImagesPagedByDateAscVersion(sourceType, sourceKey, version, 100, 0)
                 4 -> dao.getImagesPagedByDateDescVersion(sourceType, sourceKey, version, 100, 0)
                 else -> dao.getImagesPagedByNameAscVersion(sourceType, sourceKey, version, 100, 0)
+            }
+        }
+    }
+
+    @Test
+    fun randomOrderAndExactIndicesSurvivePageBoundaryChangesAndNewRowIds() = runTest {
+        val manager = RepoManager(cacheService = service)
+        val source = CachedSourceInfo(
+            sourceType, sourceKey, RssSource("news", "https://example.org/rss"),
+            CompletableDeferred(CacheSyncResult.AlreadyFresh), committedSyncVersion = version,
+        )
+        val rows = List(415) { row("$it.jpg", "p/$it.jpg", it.toLong()) }
+        val additions = List(50) { row("new$it.jpg", "p/new$it.jpg", it.toLong()) }
+        val updated = source.copy(committedSyncVersion = version + 1)
+        db.cachedItemDao().insertOrIgnore(rows)
+        db.cachedItemDao().insertOrIgnore(
+            (additions + rows.drop(1).reversed()).map { it.copy(syncVersion = version + 1) }
+        )
+        suspend fun paths(info: CachedSourceInfo, seed: Long, pageSize: Int): List<String> =
+            (0 until manager.countMedia(info, false) step pageSize).flatMap { offset ->
+                manager.loadMediaPage(info, false, 1, offset, pageSize, shuffleSeed = seed).map { it.path }
+            }
+
+        val seed = Long.MAX_VALUE
+        val before = paths(source, seed, 200)
+        assertNotEquals(before, paths(source, 45L, 200))
+        val after = paths(updated, seed, 200)
+        assertEquals(after, paths(updated, seed, 73))
+        assertEquals(before - rows.first().path, after.filterNot { it.startsWith("p/new") })
+        assertEquals(464, after.toSet().size)
+        for (index in listOf(0, 199, 200, 399, 400, after.lastIndex)) {
+            assertEquals(index, manager.locateMediaIndex(updated, false, 4, after[index], shuffleSeed = seed))
+        }
+        assertEquals(rows.map { it.path }, paths(source.copy(initialSnapshot = true), seed, 200))
+    }
+
+    @Test
+    fun frozenRandomSnapshotIgnoresAppendsUntilCommitWithoutReorderingExistingRows() = runTest {
+        val manager = RepoManager(cacheService = service)
+        val snapshot = CachedSourceInfo(
+            sourceType, sourceKey, RssSource("news", "https://example.org/rss"),
+            CompletableDeferred(CacheSyncResult.AlreadyFresh), committedSyncVersion = version, initialSnapshot = true,
+        )
+        assertEquals(0L, manager.snapshotMaxId(snapshot))
+        seed()
+        val bound = manager.snapshotMaxId(snapshot)
+        val seed = 7145L
+        suspend fun page(info: CachedSourceInfo, offset: Int) =
+            manager.loadMediaPage(info, false, 0, offset, 2, seed, bound).map { it.path }
+
+        val before = page(snapshot, 0) + page(snapshot, 2)
+        val dao = db.cachedItemDao()
+        dao.insertOrIgnore(
+            listOf(
+                row("new.jpg", "p/new.jpg", 500).copy(shuffleKey = 0),
+                row("new.mp4", "p/new.mp4", 500, CACHED_ITEM_MEDIA_KIND_VIDEO),
+                row("other.jpg", "p/other.jpg", 500).copy(syncVersion = version + 1),
+            )
+        )
+        assertEquals(4, manager.countMedia(snapshot, false, bound))
+        assertEquals(5, manager.countMedia(snapshot, true, bound))
+        assertEquals(before, page(snapshot, 0) + page(snapshot, 2))
+        assertEquals(emptyList(), page(snapshot, 4))
+        assertNull(manager.locateMediaIndex(snapshot, false, 0, "p/new.jpg", seed, bound))
+        before.forEachIndexed { index, path ->
+            assertEquals(index, manager.locateMediaIndex(snapshot, false, 0, path, seed, bound))
+        }
+
+        val committed = snapshot.copy(initialSnapshot = false)
+        assertEquals(5, manager.countMedia(committed, false, bound))
+        assertEquals(0, manager.locateMediaIndex(committed, false, 0, "p/new.jpg", seed, bound))
+        assertEquals(listOf("p/new.jpg") + before, page(committed, 0) + page(committed, 2) + page(committed, 4))
+    }
+
+    @Test
+    fun randomOrderBreaksKeyTiesByPathAndRespectsMediaFilters() = runTest {
+        val image = row("Aa.jpg", "p/Aa.jpg", 10)
+        val other = row("BB.jpg", "p/BB.jpg", 10)
+        assertEquals(image.path.hashCode(), other.path.hashCode())
+        assertNotEquals(image.shuffleKey, other.shuffleKey)
+        val video = row("v.mp4", "p/v.mp4", 20, CACHED_ITEM_MEDIA_KIND_VIDEO)
+        db.cachedItemDao().insertOrIgnore(listOf(video, other, image).map { it.copy(shuffleKey = 88) })
+        for (withVideo in listOf(false, true)) {
+            val expected = if (withVideo) listOf(image, other, video) else listOf(image, other)
+            val actual = service.loadMediaPage(
+                RssSource("news", "https://example.org/rss"), sourceType, sourceKey,
+                withVideo, 2, 0, 10, version, shuffleSeed = -10L,
+            )
+            assertEquals(expected.map { it.path }, actual.map { it.path })
+            expected.forEachIndexed { index, item ->
+                assertEquals(
+                    index,
+                    service.locateMediaIndex(sourceType, sourceKey, withVideo, 2, version, false, item.path, -10L),
+                )
             }
         }
     }

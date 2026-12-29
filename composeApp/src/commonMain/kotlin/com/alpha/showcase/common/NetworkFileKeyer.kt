@@ -13,8 +13,10 @@ internal class NetworkFileKeyer : Keyer<NetworkFile> {
 internal fun networkImageCacheKey(file: NetworkFile): String {
     val remote = file.remote as? RemoteStorage
     // Editing a source keeps its ID: also scope bytes to the endpoint and credentials.
-    val identity = listOf(remote?.id, remote?.schema, remote?.host, remote?.port,
+    val fields = listOf(remote?.id, remote?.schema, remote?.host, remote?.port,
         remote?.user, remote?.passwd, file.remote.name, file.path, file.modTime, file.size)
+    val etag = file.extra?.get("etag")?.takeIf { it.isNotBlank() }
+    val identity = (if (etag == null) fields else fields + etag)
         .joinToString("\u0000").encodeUtf8().sha256().hex()
     return "network-image-v2:$identity"
 }

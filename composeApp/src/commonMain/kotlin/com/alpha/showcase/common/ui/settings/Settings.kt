@@ -19,13 +19,18 @@ data class Settings(
     val autoOpenLatestSource: Boolean = false,
     val recursiveDirContent: Boolean = false,
     val supportVideo: Boolean = false,
-    val autoRefresh: Boolean = false,
     val zoomEffect: Boolean = false,
     val sortRule: Int = 0,
     val autoFullScreen: Boolean = false,
+    val autoRefreshHours: Int = 0,
 ) {
 
+  val sourceRefreshIntervalHours: Int
+    get() = if (autoRefreshHours in sourceRefreshOptions) autoRefreshHours else 0
+
   companion object {
+    internal val sourceRefreshOptions = listOf(0, 1, 3, 6, 12, 24)
+
     fun getDefaultInstance(): Settings {
       return Settings()
     }

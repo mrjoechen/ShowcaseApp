@@ -2,10 +2,15 @@ package com.alpha.showcase.common.repo
 
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Local
+import com.alpha.showcase.common.ui.play.PlayViewModel
+import com.alpha.showcase.common.ui.play.PlaybackSlots
+import com.alpha.showcase.common.ui.settings.SortRule
+import com.alpha.showcase.common.ui.vm.UiState
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -34,6 +39,34 @@ class LocalSourceRepoTest {
     @AfterTest
     fun tearDown() {
         root.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun playbackCanRefreshARecursiveFolderWithoutUsingTheNetworkDatabase() = runTest {
+        val result = PlayViewModel(repository).getPagedImageFileInfo(
+            source, recursive = true, sortRule = SortRule.NameDesc.value, coroutineScope = backgroundScope,
+        )
+        val items = (result as UiState.Content).data
+        val first = items.peekLoaded(0)
+        items.refreshSource()
+        testScheduler.runCurrent()
+        assertEquals(0, items.generation)
+        Files.write(root.resolve("child/new.jpg"), byteArrayOf(4))
+        items.refreshSource()
+        testScheduler.runCurrent()
+        assertEquals(4, items.size)
+        assertEquals(first, items.peekLoaded(0))
+        assertEquals(root.resolve("child/new.jpg").toString(), items.peekLoaded(1))
+
+        val slots = PlaybackSlots(items, 1)
+        slots.index = 1
+        val successor = items.peekLoaded(2)
+        Files.delete(root.resolve("root.jpg"))
+        Files.delete(root.resolve("child/new.jpg"))
+        items.refreshSource()
+        testScheduler.runCurrent()
+        slots.reconcile()
+        assertEquals(successor, slots.items.single())
     }
 
     @Test

@@ -1,9 +1,30 @@
 package com.alpha.showcase.common.ui.settings
 
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class ShowcaseSettingsModelTest {
+    @Test
+    fun sourceRefreshIntervalSurvivesSettingsPersistence() {
+        assertEquals(listOf(0, 1, 3, 6, 12, 24), Settings.sourceRefreshOptions)
+        for (hours in Settings.sourceRefreshOptions) {
+            val settings = Settings(autoRefreshHours = hours)
+            val saved = Json.encodeToString(Settings.serializer(), settings)
+            assertEquals(hours, Json.decodeFromString<Settings>(saved).sourceRefreshIntervalHours)
+        }
+    }
+
+    @Test
+    fun sourceRefreshIsOffForLegacyOrUnsupportedSettings() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacy = json.decodeFromString<Settings>("""{"autoRefresh":false,"sortRule":3}""")
+        assertEquals(3, legacy.sortRule)
+        assertEquals(0, legacy.sourceRefreshIntervalHours)
+        assertEquals(0, Settings(autoRefreshHours = 2).sourceRefreshIntervalHours)
+        assertEquals(0, Settings(autoRefreshHours = -1).sourceRefreshIntervalHours)
+    }
+
     @Test
     fun newStylesHaveUsableDefaultsForOlderConfigurations() {
         val settings = Settings()

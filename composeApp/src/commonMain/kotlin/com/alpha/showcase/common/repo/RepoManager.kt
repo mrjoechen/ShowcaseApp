@@ -1,6 +1,7 @@
 package com.alpha.showcase.common.repo
 
 import com.alpha.showcase.common.cache.CacheSyncResult
+import com.alpha.showcase.common.cache.MediaDiff
 import com.alpha.showcase.common.cache.NetworkFileCacheService
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import kotlinx.coroutines.CancellationException
@@ -57,6 +58,7 @@ class RepoManager(
     cacheService: NetworkFileCacheService? = null,
     private val unSplashSourceRepo: UnsplashRepo = UnsplashRepo(),
     private val pexelsSourceRepo: PexelsSourceRepo = PexelsSourceRepo(),
+    private val smbSourceRepoProvider: () -> SmbSourceRepo? = ::createSmbSourceRepo,
     private val defaultCacheServiceProvider: () -> NetworkFileCacheService = {
         NetworkFileCacheService.shared
     },
@@ -87,9 +89,9 @@ class RepoManager(
         NativeWebdavSourceRepo()
     }
 
-    private val smbSourceRepo by lazy {
-        createSmbSourceRepo()
-    }
+    // Native SMB handles belong to a single operation. A folder picker or a
+    // second source must never replace or close a running scan's connection.
+    private val smbSourceRepo: SmbSourceRepo? get() = smbSourceRepoProvider()
 
     private val ftpSourceRepo by lazy {
         createFtpSourceRepo()
@@ -308,16 +310,17 @@ class RepoManager(
         remoteApi: RemoteApi,
         recursive: Boolean,
         supportVideo: Boolean = false,
+        forceRefresh: Boolean = false,
     ): Result<CachedSourceInfo?> {
         return when (remoteApi) {
-            is WebDav -> ensureCachedSourceReady(remoteApi, recursive, webdavSourceRepo, supportVideo)
-            is Smb -> smbSourceRepo?.let { ensureCachedSourceReady(remoteApi, recursive, it, supportVideo) }
+            is WebDav -> ensureCachedSourceReady(remoteApi, recursive, webdavSourceRepo, supportVideo, forceRefresh)
+            is Smb -> smbSourceRepo?.let { ensureCachedSourceReady(remoteApi, recursive, it, supportVideo, forceRefresh) }
                 ?: Result.failure(Exception("SMB source is not supported on this platform"))
-            is UnSplashSource -> ensureCachedSourceReady(remoteApi, recursive, unSplashSourceRepo, supportVideo)
-            is PexelsSource -> ensureCachedSourceReady(remoteApi, recursive, pexelsSourceRepo, supportVideo)
-            is TMDBSource -> ensureCachedSourceReady(remoteApi, recursive, tmdbSourceRepo, supportVideo)
-            is S3Source -> ensureCachedSourceReady(remoteApi, recursive, s3SourceRepo, supportVideo)
-            is RssSource -> ensureCachedSourceReady(remoteApi, recursive, rssSourceRepo, supportVideo)
+            is UnSplashSource -> ensureCachedSourceReady(remoteApi, recursive, unSplashSourceRepo, supportVideo, forceRefresh)
+            is PexelsSource -> ensureCachedSourceReady(remoteApi, recursive, pexelsSourceRepo, supportVideo, forceRefresh)
+            is TMDBSource -> ensureCachedSourceReady(remoteApi, recursive, tmdbSourceRepo, supportVideo, forceRefresh)
+            is S3Source -> ensureCachedSourceReady(remoteApi, recursive, s3SourceRepo, supportVideo, forceRefresh)
+            is RssSource -> ensureCachedSourceReady(remoteApi, recursive, rssSourceRepo, supportVideo, forceRefresh)
             else -> Result.success(null)
         }
     }
@@ -327,12 +330,14 @@ class RepoManager(
         recursive: Boolean,
         sourceRepo: BatchSourceRepository<T, NetworkFile>,
         supportVideo: Boolean,
+        forceRefresh: Boolean,
     ): Result<CachedSourceInfo?> {
         return cacheService.ensureCacheReady(
             remoteApi = remoteApi,
             recursive = recursive,
             repository = sourceRepo,
             supportVideo = supportVideo,
+            forceRefresh = forceRefresh,
         ).map { ready ->
             CachedSourceInfo(
                 sourceType = ready.sourceType,
@@ -346,18 +351,24 @@ class RepoManager(
         }
     }
 
-    /**
-     * Count media items in cache.
-     */
+    /** Freeze the first sync's append-only rows before counting and shuffling them. */
+    suspend fun snapshotMaxId(cachedSourceInfo: CachedSourceInfo): Long {
+        val version = cachedSourceInfo.committedSyncVersion ?: return 0L
+        return cacheService.snapshotMaxId(cachedSourceInfo.sourceType, cachedSourceInfo.sourceKey, version)
+    }
+
+    /** Count media in the frozen first-sync window or the entire committed version. */
     suspend fun countMedia(
         cachedSourceInfo: CachedSourceInfo,
         supportVideo: Boolean,
+        snapshotMaxId: Long? = null,
     ): Int {
         return cacheService.countMedia(
             cachedSourceInfo.sourceType,
             cachedSourceInfo.sourceKey,
             supportVideo,
             cachedSourceInfo.committedSyncVersion,
+            snapshotMaxId = snapshotMaxId.takeIf { cachedSourceInfo.initialSnapshot },
         )
     }
 
@@ -372,6 +383,18 @@ class RepoManager(
         )
     }
 
+    internal suspend fun mediaDiff(
+        info: CachedSourceInfo,
+        newVersion: Long,
+        supportVideo: Boolean,
+    ): MediaDiff = cacheService.mediaDiff(
+        sourceType = info.sourceType,
+        sourceKey = info.sourceKey,
+        oldVersion = requireNotNull(info.committedSyncVersion),
+        newVersion = newVersion,
+        supportVideo = supportVideo,
+    )
+
     /**
      * Resolve the CURRENT index of the media at [path] under a session's pinned
      * version and ordering — identity re-anchoring after a refresh. Null when the
@@ -382,6 +405,8 @@ class RepoManager(
         supportVideo: Boolean,
         sortRule: Int,
         path: String,
+        shuffleSeed: Long? = null,
+        snapshotMaxId: Long? = null,
     ): Int? {
         val version = cachedSourceInfo.committedSyncVersion ?: return null
         return cacheService.locateMediaIndex(
@@ -392,6 +417,8 @@ class RepoManager(
             syncVersion = version,
             insertionOrder = cachedSourceInfo.initialSnapshot,
             path = path,
+            shuffleSeed = shuffleSeed,
+            snapshotMaxId = snapshotMaxId.takeIf { cachedSourceInfo.initialSnapshot },
         )
     }
 
@@ -404,6 +431,8 @@ class RepoManager(
         sortRule: Int,
         offset: Int,
         limit: Int,
+        shuffleSeed: Long? = null,
+        snapshotMaxId: Long? = null,
     ): List<NetworkFile> {
         return cacheService.loadMediaPage(
             remoteApi = cachedSourceInfo.remoteApi,
@@ -415,6 +444,8 @@ class RepoManager(
             limit = limit,
             syncVersion = cachedSourceInfo.committedSyncVersion,
             insertionOrder = cachedSourceInfo.initialSnapshot,
+            shuffleSeed = shuffleSeed,
+            snapshotMaxId = snapshotMaxId.takeIf { cachedSourceInfo.initialSnapshot },
         )
     }
 

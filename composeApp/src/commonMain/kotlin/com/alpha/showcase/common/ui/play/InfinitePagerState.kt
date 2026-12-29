@@ -12,7 +12,7 @@ import androidx.compose.runtime.snapshotFlow
 
 /**
  * Fixed virtual page count for the infinite slide pagers. It is deliberately
- * INDEPENDENT of the dataset size: the pager addresses items with `page % size`,
+ * INDEPENDENT of the dataset size: the pager addresses items with a cyclic offset,
  * so a single large, constant page count works for any size and — crucially —
  * never has to change when the dataset is refreshed. That lets us keep ONE
  * [PagerState] for the pager's whole lifetime instead of rebuilding it (which
@@ -57,13 +57,19 @@ class InfinitePagerController internal constructor(
 ) {
     // Modulo divisor for indexing; only advanced to the live size on a clean settle.
     private var displaySizeState by mutableIntStateOf(data.size.coerceAtLeast(1))
+    // The virtual pager need not move when an insertion changes the shown item's
+    // ordinal. Shift the mapping instead, retaining its renderer and playback timer.
+    private var indexOffset by mutableIntStateOf(0)
+
+    private fun indexFor(page: Int, size: Int): Int =
+        ((page.toLong() + indexOffset) % size).toInt()
     // The generation we have currently adopted. While the live generation matches,
     // we render live data and keep recording the settled item. When it diverges
     // (a refresh landed), we keep showing the recorded pre-refresh item until the
-    // pager settles on a new page.
+    // pager is idle.
     private var adoptedGeneration by mutableIntStateOf(data.generation)
+    internal val refreshPending get() = data.generation != adoptedGeneration
 
-    private var lastSettledPage = pagerState.currentPage
     // The items shown in the visible window (current page ± PIN_RADIUS), recorded
     // CONTINUOUSLY by virtual page while the generation is stable (i.e. captured
     // BEFORE any refresh). When a refresh lands we keep returning these so neither
@@ -75,10 +81,6 @@ class InfinitePagerController internal constructor(
     // Set while we issue an internal re-anchor scrollToPage so reconcile() ignores
     // the resulting currentPage change instead of treating it as a user turn.
     private var reanchoring = false
-    // A locally-cancelled or generation-invalidated snap must be eligible to retry
-    // even when it stopped on lastSettledPage. The destination pin remains the
-    // shown identity for that next round.
-    private var anchorSnapPending = false
 
     // Deferred adoption belongs to a concrete generation + located page + stable
     // media key and counts only that page's completed requests.
@@ -102,11 +104,11 @@ class InfinitePagerController internal constructor(
      * other page reads live data (so a page being scrolled toward shows fresh data).
      */
     fun item(page: Int): Any {
-        if (data.generation != adoptedGeneration) {
+        if (refreshPending) {
             pinnedWindow[page]?.let { return it }
         }
         val size = displaySizeState.coerceAtLeast(1)
-        return data[page % size]
+        return data[indexFor(page, size)]
     }
 
     private fun captureWindow(
@@ -117,7 +119,7 @@ class InfinitePagerController internal constructor(
         val s = size.coerceAtLeast(1)
         val window = HashMap<Int, Any>(PIN_RADIUS * 2 + 1)
         for (p in (centerPage - PIN_RADIUS)..(centerPage + PIN_RADIUS)) {
-            // Prefer the genuinely LOADED item: data[p % s] substitutes a page-0
+            // Prefer the genuinely LOADED item: data[indexFor(p, s)] substitutes a page-0
             // fallback while a page is still loading, and pinning that stand-in
             // would make the next refresh "jump back" to a wrong image. While the
             // real item hasn't arrived, keep the previous pin for this virtual
@@ -126,10 +128,10 @@ class InfinitePagerController internal constructor(
             // the async load, whose arrival bumps pagesRevision and re-runs this
             // capture with the real item.
             val value = capturedPagerItem(
-                loaded = data.peekLoaded(p % s),
+                loaded = data.peekLoaded(indexFor(p, s)),
                 previousPin = pinnedWindow[p],
                 preservePreviousPin = preservePreviousPins,
-            ) { runCatching { data[p % s] }.getOrNull() }
+            ) { runCatching { data[indexFor(p, s)] }.getOrNull() }
             value?.let { window[p] = it }
         }
         return window
@@ -146,7 +148,7 @@ class InfinitePagerController internal constructor(
         if (!shouldAttemptInitialPagerAlignment(pagerState.isScrollInProgress)) return false
         val size = displaySizeState.coerceAtLeast(1)
         val page = pagerState.currentPage
-        val index = page % size
+        val index = indexFor(page, size)
         if (index == 0 || data.peekLoaded(index) != null) return true
         val aligned = page - index
         val plan = AnchorSnapPlan(
@@ -172,7 +174,6 @@ class InfinitePagerController internal constructor(
         ) {
             return false
         }
-        lastSettledPage = aligned
         pinnedWindow = captureWindow(aligned, size)
         return true
     }
@@ -180,7 +181,7 @@ class InfinitePagerController internal constructor(
     /**
      * Called on any pager-state or generation change. While the generation is
      * stable it keeps recording the current settled item (the pre-refresh pin).
-     * Once a refresh has landed AND the pager has settled on a DIFFERENT page, it
+     * Once a refresh has landed and the pager is idle, it
      * adopts the refreshed size/generation — re-anchoring the pager page so the
      * just-settled image is preserved across the size change (otherwise the same
      * virtual page would re-map to a different index under the new modulo and the
@@ -193,35 +194,30 @@ class InfinitePagerController internal constructor(
         val page = pagerState.currentPage
 
         if (liveGeneration == adoptedGeneration) {
-            anchorSnapPending = false
             // No refresh pending: keep the pinned window up to date with what's on
             // screen, but only while idle on the settled page (so the recorded
             // values are committed images, captured before any future refresh).
             if (!scrolling) {
-                lastSettledPage = page
                 pinnedWindow = captureWindow(page, displaySize)
             }
             return
         }
 
-        // A refresh is pending. Don't adopt while scrolling, and don't adopt until
-        // the user has turned to a new page — the window keeps the visible images
-        // (current + adjacent) fixed throughout the gesture.
-        if (scrolling || (page == lastSettledPage && !anchorSnapPending)) return
+        // A single-image source cannot turn until it adopts the new count.
+        // Re-anchor on idle so even the very next turn follows the updated order.
+        if (scrolling || data.isEmpty) return
 
         // The image the user is ACTUALLY seeing at this just-settled page. While a
         // refresh is pending, item() returns pinnedWindow[page] (the pre-refresh
-        // image) — NOT data[page % oldSize], which now yields refreshed content
+        // image) — NOT data[indexFor(page, oldSize)], which now yields refreshed content
         // because page 0 was swapped. We must re-anchor onto the pinned image, so
         // prefer it and only fall back to live data when the page wasn't pinned.
         val oldSize = displaySizeState.coerceAtLeast(1)
-        val shownItem = pinnedWindow[page] ?: runCatching { data[page % oldSize] }.getOrNull()
+        val shownItem = pinnedWindow[page] ?: runCatching { data[indexFor(page, oldSize)] }.getOrNull()
 
         val newSize = data.size.coerceAtLeast(1)
 
-        // Find the shown item's index in the refreshed data and pick a virtual page
-        // that maps to it under newSize. Falls back to the raw mapping when the item
-        // no longer exists in the refreshed data.
+        // Keep the virtual page fixed and map it to the shown item's new position.
         var resolvedIndex = shownItem?.let { data.indexOfLoaded(it) }
         if (resolvedIndex == null && shownItem != null) {
             // Right after a refresh the fresh cache usually holds only page 0, so
@@ -229,7 +225,7 @@ class InfinitePagerController internal constructor(
             // the BACKING STORE for the item's real index under the refreshed
             // ordering (stable media key): a numeric-modulo guess would wait on an
             // unrelated page and unfreeze onto a different image.
-            val located = data.locate(shownItem)
+            val located = data.locate(shownItem) ?: data.successorOf(shownItem)
             // Re-validate after the suspension: a newer refresh (G2) may have
             // landed or the user may have started a new gesture while the DB
             // lookup ran; scrolling/unfreezing against that stale plan would jump.
@@ -258,72 +254,19 @@ class InfinitePagerController internal constructor(
                         data.preload(located)
                         return
                     }
-                    // Repeated failure/empty completions for the true target page
-                    // exhausted the wait. The stable item remains pinned through
-                    // the positional snap below.
+                    // Repeated failure/empty completions exhausted the wait.
                     resolvedIndex = located
                 } else {
-                    // The page may have loaded between locate and this check; find
-                    // the exact post-shuffle slot by stable key before snapping.
+                    // The page may have arrived while the lookup was running.
                     resolvedIndex = data.indexOfLoaded(shownItem) ?: located
                 }
             }
-            // located == null: the media no longer exists in the refreshed data —
-            // fall through to the positional mapping.
         }
-        val targetIndex = (resolvedIndex ?: (page % newSize))
-            .coerceIn(0, newSize - 1)
-        var target = page - (page % newSize) + targetIndex
-        if (target < 0) target += newSize
-        if (target >= INFINITE_PAGE_COUNT) target -= newSize
-        target = target.coerceIn(0, INFINITE_PAGE_COUNT - 1)
-
-        // Do not publish newSize/adoptedGeneration before the suspending mutation.
-        // Both endpoints are pinned to the G1 item so a G2 arriving mid-snap cannot
-        // make the destination render G2's unrelated live modulo item.
-        val plan = AnchorSnapPlan(
-            plannedGeneration = liveGeneration,
-            originPage = page,
-            targetPage = target,
-            shownItem = shownItem,
-        )
-        pinnedWindow = plan.withTemporaryPins(pinnedWindow)
-        anchorSnapPending = true
-
-        val mutationCompleted = if (target == page) {
-            true
-        } else {
-            reanchoring = true
-            try {
-                runPagerMutation { pagerState.scrollToPage(target) }
-            } finally {
-                reanchoring = false
-            }
-        }
-        if (!mutationCompleted) reconcileSignal.requestRetry()
-        if (!plan.canAdopt(
-                mutationCompleted = mutationCompleted,
-                currentGeneration = data.generation,
-                currentPage = pagerState.currentPage,
-                isScrollInProgress = pagerState.isScrollInProgress,
-            )
-        ) {
-            anchorWait.onAdoptionResult(adopted = false)
-            return
-        }
-
-        // Commit only after the plan is still current and the Pager is idle at its
-        // exact destination. Until here displaySize remains the previously adopted
-        // value and origin/destination remain frozen.
+        val targetIndex = resolvedIndex ?: (indexFor(page, oldSize) % newSize)
+        indexOffset = (targetIndex - page % newSize).mod(newSize)
         displaySizeState = newSize
         adoptedGeneration = liveGeneration
-        lastSettledPage = target
-        anchorSnapPending = false
-        pinnedWindow = captureWindow(
-            centerPage = target,
-            size = newSize,
-            preservePreviousPins = false,
-        )
+        pinnedWindow = captureWindow(page, newSize, preservePreviousPins = false)
         anchorWait.onAdoptionResult(adopted = true)
     }
 }
@@ -354,7 +297,7 @@ fun rememberInfinitePagerController(data: PagingPlayItems): InfinitePagerControl
     // Reconcile on any change to the dataset generation, page-content revision or
     // the pager's motion state: keep the pre-refresh pin current while stable
     // (including when an async page load replaces the fallback that was on
-    // screen), and adopt the refreshed data once the pager settles on a new page.
+    // screen), and adopt the refreshed data once the pager is idle.
     LaunchedEffect(controller) {
         // A reused PagerState after a SOURCE SWAP can sit on a virtual page whose
         // mapping under the new dataset isn't loaded — realign before reconciling.
