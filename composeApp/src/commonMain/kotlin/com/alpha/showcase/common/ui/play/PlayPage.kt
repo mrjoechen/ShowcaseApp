@@ -297,7 +297,7 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
         AnimatedVisibility(closeButtonVisibility.isVisible,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.safeDrawingPadding().align(Alignment.TopCenter)){
+            modifier = Modifier.safeDrawingPadding().align(Alignment.TopEnd)){
             IconButton(
                 onClick = onBack,
                 modifier = Modifier.padding(30.dp).focusable().background(Color.Gray.copy(0.5f), shape = CircleShape)
