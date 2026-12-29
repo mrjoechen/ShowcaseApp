@@ -13,11 +13,13 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 
@@ -92,6 +94,7 @@ internal data class PreparedPagingRefresh(
     // An incremental refresh also prepares the resident window beyond page zero.
     val additionalPages: Map<Int, List<Any>> = emptyMap(),
     val locateSuccessor: (suspend (Any) -> Int?)? = null,
+    val listIndex: PlaybackListIndex? = null,
 ) {
     init {
         require(totalCount >= 0)
@@ -100,20 +103,6 @@ internal data class PreparedPagingRefresh(
                 (totalCount > 0 && firstPage.isNotEmpty()),
         )
     }
-}
-
-/** Only removed identities need a fallback. Walk backwards so a run of deletions
- * maps to the same surviving neighbour, even across the end of the old queue. */
-internal fun listSuccessors(previous: List<Any>, current: List<Any>): suspend (Any) -> Int? {
-    val positions = current.indices.associateBy { stableMediaKey(current[it]) }
-    var next = previous.firstNotNullOfOrNull { positions[stableMediaKey(it)] } ?: 0
-    val removed = mutableMapOf<Any, Int>()
-    for (i in previous.indices.reversed()) {
-        val key = stableMediaKey(previous[i]) ?: continue
-        val position = positions[key]
-        if (position == null) removed[key] = next else next = position
-    }
-    return { item -> removed[stableMediaKey(item)] }
 }
 
 /**
@@ -180,8 +169,11 @@ class PagingPlayItems(
     private val _generation = mutableIntStateOf(0)
     val generation: Int get() = _generation.intValue
 
-    private val pages = mutableStateMapOf<Int, List<Any>>()
-    internal fun loadedPages(): Map<Int, List<Any>> = pages.toMap()
+    // Publish the list and index together. Identity equality avoids comparing
+    // two entire lists on the page dispatcher after a change near their end.
+    private class Page(val items: List<Any>, val index: PlaybackListIndex? = null)
+    private val pages = mutableStateMapOf<Int, Page>()
+    internal fun loadedPages(): Map<Int, List<Any>> = pages.toMap().mapValues { it.value.items }
 
     // Only grids need these keys. Repeated URLs must own separate compositions,
     // and an unloaded tile must never borrow the fallback photo's key.
@@ -189,7 +181,7 @@ class PagingPlayItems(
         val occurrences = mutableMapOf<String, Int>()
         buildMap<Int, String> {
             for (page in pages.keys.sorted()) {
-                pages.getValue(page).forEachIndexed { offset, item ->
+                pages.getValue(page).items.forEachIndexed { offset, item ->
                     val identity = stableMediaKey(item).toString()
                     val occurrence = occurrences[identity] ?: 0
                     occurrences[identity] = occurrence + 1
@@ -199,11 +191,11 @@ class PagingPlayItems(
         }
     }
 
-    internal fun gridKey(index: Int): Any = gridKeys.value[index] ?: index
+    internal fun gridKey(index: Int): Any = pages[0]?.index?.gridKey(index) ?: gridKeys.value[index] ?: index
 
     private val gridIndices = derivedStateOf { gridKeys.value.entries.associate { it.value to it.key } }
 
-    internal fun gridIndex(key: Any): Int = when (key) {
+    internal fun gridIndex(key: Any): Int = pages[0]?.index?.gridIndex(key) ?: when (key) {
         is Int -> if (key in 0 until size && gridKey(key) == key) key else -1
         is String -> gridIndices.value[key] ?: -1
         else -> -1
@@ -329,7 +321,7 @@ class PagingPlayItems(
 
     init {
         if (initialPage.isNotEmpty()) {
-            pages[0] = initialPage
+            pages[0] = Page(initialPage, if (pageSize == Int.MAX_VALUE) PlaybackListIndex(initialPage) else null)
         }
     }
 
@@ -360,9 +352,6 @@ class PagingPlayItems(
                 totalCount = newTotalCount,
                 firstPage = freshPage0,
                 commitCandidatePin = { true },
-                locateSuccessor = if (totalCount <= pageSize && newTotalCount <= pageSize) {
-                    listSuccessors(pages[0].orEmpty(), freshPage0)
-                } else null,
             )
         }
     }
@@ -696,20 +685,20 @@ class PagingPlayItems(
         stalePages.clear()
         // Preserve unchanged pages. A page loaded while the diff was being
         // prepared can only be used as a fallback until its new rows arrive.
-        for ((number, items) in pages.toMap()) {
+        for ((number, page) in pages.toMap()) {
             if (number == 0 || number in prepared.additionalPages) continue
             pages.remove(number)
-            if (number * pageSize < prepared.totalCount) stalePages[number] = items
+            if (number * pageSize < prepared.totalCount) stalePages[number] = page.items
         }
         loadingPages.clear()
         pageAttemptRevisions.clear()
         if (prepared.firstPage.isEmpty()) {
             pages.clear()
         } else {
-            pages[0] = prepared.firstPage
+            pages[0] = Page(prepared.firstPage, prepared.listIndex)
             for ((number, items) in prepared.additionalPages) {
                 // Don't resurrect a page evicted during preparation.
-                if (number in pages) pages[number] = items
+                if (number in pages) pages[number] = Page(items)
             }
         }
         _totalCount.intValue = prepared.totalCount
@@ -765,7 +754,19 @@ class PagingPlayItems(
     private suspend fun prepareRefreshOrNull(
         prepare: suspend () -> PreparedPagingRefresh?,
     ): PreparedPagingRefresh? = try {
-        prepare()
+        prepare()?.let { candidate ->
+            if (locateIndex != null || candidate.totalCount == 0 ||
+                candidate.totalCount > pageSize || candidate.firstPage.size != candidate.totalCount
+            ) return@let candidate
+            val previous = pages[0]
+            fun buildIndex() = PlaybackListIndex(candidate.firstPage, previous?.items.orEmpty(), previous?.index)
+            val index = if (maxOf(previous?.items?.size ?: 0, candidate.totalCount) > DEFAULT_PAGE_SIZE) {
+                withContext(Dispatchers.Default) { buildIndex() }
+            } else {
+                buildIndex()
+            }
+            candidate.copy(listIndex = index)
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (failure: Exception) {
@@ -802,7 +803,7 @@ class PagingPlayItems(
         val pageNum = safeIndex / pageSize
         val pageOffset = safeIndex % pageSize
 
-        val page = pages[pageNum]
+        val page = pages[pageNum]?.items
         if (page != null && pageOffset < page.size) {
             preloadAdjacent(pageNum)
             return page[pageOffset]
@@ -829,7 +830,7 @@ class PagingPlayItems(
         val count = totalCount
         if (count <= 0) return null
         val safeIndex = ((index % count) + count) % count
-        val page = pages[safeIndex / pageSize] ?: return null
+        val page = pages[safeIndex / pageSize]?.items ?: return null
         return page.getOrNull(safeIndex % pageSize)
     }
 
@@ -839,7 +840,7 @@ class PagingPlayItems(
     fun randomLoaded(): Any {
         val allPages = pages.values.toList()
         if (allPages.isEmpty()) return EMPTY_PLACEHOLDER
-        val page = allPages[kotlin.random.Random.nextInt(allPages.size)]
+        val page = allPages[kotlin.random.Random.nextInt(allPages.size)].items
         if (page.isEmpty()) return EMPTY_PLACEHOLDER
         return page[kotlin.random.Random.nextInt(page.size)]
     }
@@ -866,12 +867,21 @@ class PagingPlayItems(
      */
     fun indexOfLoaded(item: Any?): Int? {
         if (item == null) return null
+        pages[0]?.index?.let { return it.indexOf(item) }
         val key = stableMediaKey(item) ?: return null
         for ((pageNum, page) in pages) {
-            val offset = page.indexOfFirst { stableMediaKey(it) == key }
+            val offset = page.items.indexOfFirst { stableMediaKey(it) == key }
             if (offset >= 0) return pageNum * pageSize + offset
         }
         return null
+    }
+
+    /** Restore the same occurrence of a repeated photo across one list update. */
+    internal fun indexOfAnchor(item: Any?, oldIndex: Int, oldGeneration: Int): Int? {
+        if (item != null && oldGeneration == generation - 1) {
+            pages[0]?.index?.let { return it.indexOf(item, oldIndex) }
+        }
+        return indexOfLoaded(item)
     }
 
     /**
@@ -883,7 +893,12 @@ class PagingPlayItems(
     suspend fun locate(item: Any?): Int? = resolvePosition(item, locateIndex)
 
     /** Position of the next surviving photo in the order before the last refresh. */
-    internal suspend fun successorOf(item: Any?): Int? = resolvePosition(item, locateSuccessor)
+    internal suspend fun successorOf(item: Any?, oldIndex: Int = -1, oldGeneration: Int = -1): Int? {
+        if (locateSuccessor != null) return resolvePosition(item, locateSuccessor)
+        // Gap positions refer to the immediately preceding list only.
+        if (oldGeneration != generation - 1) return null
+        return pages[0]?.index?.successor(oldIndex)
+    }
 
     private suspend fun resolvePosition(item: Any?, locator: (suspend (Any) -> Int?)?): Int? {
         if (item == null || locator == null) return null
@@ -938,7 +953,7 @@ class PagingPlayItems(
                     val items = result.getOrNull()
                     if (items != null) {
                         if (items.isNotEmpty()) {
-                            pages[pageNum] = items
+                            pages[pageNum] = Page(items)
                         }
                         // An authoritative current-generation answer (even an
                         // empty one) obsoletes the pre-refresh stale copy. A
@@ -992,13 +1007,13 @@ class PagingPlayItems(
     private fun getFallback(targetPage: Int, offset: Int): Any {
         val nearest = pages.keys.minByOrNull { abs(it - targetPage) }
             ?: return firstLoadedOrPlaceholder()
-        val page = pages[nearest] ?: return firstLoadedOrPlaceholder()
+        val page = pages[nearest]?.items ?: return firstLoadedOrPlaceholder()
         if (page.isEmpty()) return firstLoadedOrPlaceholder()
         return page[offset.coerceIn(0, page.size - 1)]
     }
 
     private fun firstLoadedOrPlaceholder(): Any {
-        val page = pages.values.firstOrNull { it.isNotEmpty() } ?: return EMPTY_PLACEHOLDER
+        val page = pages.values.firstOrNull { it.items.isNotEmpty() }?.items ?: return EMPTY_PLACEHOLDER
         return page.first()
     }
 }

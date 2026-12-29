@@ -407,6 +407,19 @@ class RepoManager(
         supportVideo = supportVideo,
     )
 
+    internal suspend fun nextSurvivingMediaPath(
+        previous: CachedSourceInfo,
+        current: CachedSourceInfo,
+        supportVideo: Boolean,
+        sortRule: Int,
+        path: String,
+        shuffleSeed: Long?,
+    ): String? = cacheService.nextSurvivingMediaPath(
+        previous.sourceType, previous.sourceKey,
+        requireNotNull(previous.committedSyncVersion), requireNotNull(current.committedSyncVersion),
+        supportVideo, sortRule, path, shuffleSeed,
+    )
+
     /**
      * Resolve the CURRENT index of the media at [path] under a session's pinned
      * version and ordering — identity re-anchoring after a refresh. Null when the

@@ -435,15 +435,13 @@ open class PlayViewModel(repo: RepoManager? = null) {
                                     val result = readSource(refreshing = true)
                                     val fresh = (result as? UiState.Content)?.data
                                     if (fresh == null || fresh == old) null else {
-                                        val existing = old.associateBy(::stableMediaKey)
                                         val updated = fresh.map { item ->
-                                            existing[stableMediaKey(item)]?.takeIf { it == item } ?: item
+                                            items.indexOfLoaded(item)?.let(old::getOrNull)?.takeIf { it == item } ?: item
                                         }
                                         PreparedPagingRefresh(
                                             totalCount = updated.size,
                                             firstPage = updated,
                                             commitCandidatePin = { true },
-                                            locateSuccessor = listSuccessors(old, updated),
                                         )
                                     }
                                 }
@@ -639,7 +637,12 @@ open class PlayViewModel(repo: RepoManager? = null) {
                 return@withContext
             }
 
-            val removed = diff?.removed.orEmpty()
+            // The published resolver must not retain the diff or deleted paths.
+            val successor: (suspend (Any) -> Int?)? = when (diff?.removed?.size) {
+                null, 0 -> null
+                oldCount -> { _ -> 0 }
+                else -> { item -> order.locateSuccessor(current, candidate, item) }
+            }
             pagingItems.publishSourceRefresh(claimIf = { session.info === current }) {
                 prepareCandidateRefresh(
                     candidate = candidate,
@@ -648,9 +651,8 @@ open class PlayViewModel(repo: RepoManager? = null) {
                     commitCandidatePin = { session.commitCandidate(current, candidate) },
                     diff = diff,
                     loaded = pagingItems.loadedPages(),
-                    locateSuccessor = if (removed.isEmpty()) null else { item ->
-                        order.locateSuccessor(current, candidate, oldCount, removed, item)
-                    },
+                    locateSuccessor = successor,
+                    knownCount = count,
                 )
             }
         }
@@ -700,23 +702,29 @@ open class PlayViewModel(repo: RepoManager? = null) {
         diff: MediaDiff? = null,
         loaded: Map<Int, List<Any>> = emptyMap(),
         locateSuccessor: (suspend (Any) -> Int?)? = null,
+        knownCount: Int? = null,
     ): PreparedPagingRefresh? = withContext(Dispatchers.Default) {
-        val count = sourceRepo.countMedia(candidate, order.supportVideo)
-        if (count == 0) return@withContext PreparedPagingRefresh(0, emptyList(), commitCandidatePin)
-
+        val count = knownCount ?: sourceRepo.countMedia(candidate, order.supportVideo)
+        val pageSize = PagingPlayItems.DEFAULT_PAGE_SIZE
+        val onlyRemoval = diff?.takeIf { it.added.isEmpty() && it.modified.isEmpty() }?.removed?.singleOrNull()
+        var successor = locateSuccessor
         // Only the bounded resident window is materialized. Reuse unchanged models
         // across page boundaries, including authenticated WebDAV and signed S3 data.
         val reusable = mutableMapOf<String, Any>()
-        if (diff != null) {
-            for (page in loaded.values) for (item in page) {
+        if (count > 0 && diff != null) {
+            for ((number, page) in loaded) for ((offset, item) in page.withIndex()) {
                 for (path in cachePathCandidates(api, item)) {
-                    if (path !in diff.modified && path !in diff.removed && path !in diff.added) {
+                    if (path == onlyRemoval) {
+                        // With no other changes, the next photo takes this slot
+                        // in every sort order. Capture just its index, wrapping at the end.
+                        val next = (number * pageSize + offset) % count
+                        successor = { next }
+                    } else if (path !in diff.modified && path !in diff.removed && path !in diff.added) {
                         reusable[path] = item
                     }
                 }
             }
         }
-        val pageSize = PagingPlayItems.DEFAULT_PAGE_SIZE
         val updated = mutableMapOf<Int, List<Any>>()
         for (number in loaded.keys + 0) {
             val offset = number * pageSize
@@ -732,12 +740,16 @@ open class PlayViewModel(repo: RepoManager? = null) {
             if (page.size != minOf(pageSize, count - offset)) return@withContext null
             updated[number] = page
         }
+        // A superseded version can read as empty after eviction or still
+        // supply complete pages during grace. Check both after preparing.
+        val current = sourceRepo.resolveCommittedSyncVersion(candidate)
+        val stillCommitted = current != null && current == candidate.committedSyncVersion
         PreparedPagingRefresh(
             totalCount = count,
-            firstPage = checkNotNull(updated.remove(0)),
-            commitCandidatePin = commitCandidatePin,
+            firstPage = if (count == 0) emptyList() else checkNotNull(updated.remove(0)),
+            commitCandidatePin = { stillCommitted && commitCandidatePin() },
             additionalPages = updated,
-            locateSuccessor = locateSuccessor,
+            locateSuccessor = successor,
         )
     }
 
@@ -774,30 +786,16 @@ open class PlayViewModel(repo: RepoManager? = null) {
         suspend fun locate(info: CachedSourceInfo, path: String) =
             sourceRepo.locateMediaIndex(info, supportVideo, sortRule, path, shuffleSeed, snapshotMaxId)
 
-        // The cache retains the previous committed version. Walk it only when the
-        // visible item disappeared, then locate the survivor under the new sort.
         suspend fun locateSuccessor(
             previous: CachedSourceInfo,
             current: CachedSourceInfo,
-            previousCount: Int,
-            removed: Set<String>,
             item: Any,
         ): Int? = withContext(Dispatchers.Default) {
-            val path = cachePathCandidates(previous.remoteApi, item).firstOrNull { it in removed }
-                ?: return@withContext null
-            if (removed.size == previousCount) return@withContext 0
-            val index = locate(previous, path) ?: return@withContext null
-            var offset = (index + 1) % previousCount
-            // Including the removed anchor, at most removed.size steps are needed.
-            var remaining = removed.size
-            while (remaining > 0) {
-                val limit = minOf(remaining, previousCount - offset, PagingPlayItems.DEFAULT_PAGE_SIZE)
-                val rows = page(previous, offset, limit)
-                if (rows.isEmpty()) break
-                val survivor = rows.firstOrNull { it.path !in removed }
-                if (survivor != null) return@withContext locate(current, survivor.path)
-                remaining -= rows.size
-                offset = (offset + rows.size) % previousCount
+            for (path in cachePathCandidates(previous.remoteApi, item)) {
+                val next = sourceRepo.nextSurvivingMediaPath(
+                    previous, current, supportVideo, sortRule, path, shuffleSeed,
+                ) ?: continue
+                return@withContext locate(current, next)
             }
             null
         }

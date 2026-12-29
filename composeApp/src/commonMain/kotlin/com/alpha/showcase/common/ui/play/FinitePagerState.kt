@@ -121,9 +121,9 @@ class FinitePagerCountController internal constructor(
 
         // When the shown photo was deleted, follow its old playback order.
         val shown = frozenWindow[page] ?: shownItem()
-        var resolvedIndex = shown?.let { data.indexOfLoaded(it) }
+        var resolvedIndex = data.indexOfAnchor(shown, page, adoptedGeneration)
         if (resolvedIndex == null && shown != null) {
-            val located = data.locate(shown) ?: data.successorOf(shown)
+            val located = data.locate(shown) ?: data.successorOf(shown, page, adoptedGeneration)
             // Re-validate after the suspension: a newer refresh may have landed,
             // or the user may have moved the pager while the DB lookup ran.
             // Acting on the stale plan would scroll/unfreeze against the wrong
@@ -157,7 +157,7 @@ class FinitePagerCountController internal constructor(
                     resolvedIndex = located
                 } else {
                     // The page may have arrived while the lookup was running.
-                    resolvedIndex = data.indexOfLoaded(shown) ?: located
+                    resolvedIndex = data.indexOfAnchor(shown, page, adoptedGeneration) ?: located
                 }
             }
         }

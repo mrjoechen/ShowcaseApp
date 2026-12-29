@@ -19,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Separate Room connections and refresh registries, as in two desktop processes. */
@@ -47,6 +48,7 @@ class NetworkFileCacheServiceSharedDatabaseTest {
     }
 
     private fun listing(
+        extra: (String) -> Map<String, String>? = { null },
         list: suspend (emit: suspend (String) -> Unit) -> Unit,
     ) = object : BatchSourceRepository<Smb, NetworkFile> {
         override suspend fun streamItems(
@@ -58,7 +60,9 @@ class NetworkFileCacheServiceSharedDatabaseTest {
         ): Result<Long> {
             var count = 0L
             list { name ->
-                onBatch(listOf(NetworkFile(remoteApi, "/album/$name", name, false, 1, "image/jpeg", "1")))
+                onBatch(listOf(NetworkFile(
+                    remoteApi, "/album/$name", name, false, 1, "image/jpeg", "1", extra = extra(name),
+                )))
                 count++
             }
             return Result.success(count)
@@ -73,11 +77,191 @@ class NetworkFileCacheServiceSharedDatabaseTest {
         recursive = true,
         filter = null,
         forceRefresh = true,
-        repository = listing(list),
+        repository = listing(list = list),
     )
 
     private suspend fun metadata() = assertNotNull(db.cacheMetadataDao().getBySource(type, key))
     private suspend fun names() = db.cachedItemDao().getBySource(type, key).map { it.name }.sorted()
+
+    @Test
+    fun repeatedIdenticalDirectoryScansKeepTheSameRowsAndDoNotEvictTheGraceVersion() = runBlocking {
+        first.scan { it("grace.jpg") }.getOrThrow()
+        first.scan { emit -> emit("a.jpg"); emit("b.jpg") }.getOrThrow()
+        val before = db.cachedItemDao().getBySource(type, key)
+        val initial = metadata()
+        repeat(3) {
+            val ready = second.ensureCacheReady(
+                source, true, listing { emit -> emit("a.jpg"); emit("b.jpg") }, forceRefresh = true,
+            ).getOrThrow()
+            assertEquals(2, assertIs<CacheSyncResult.Completed>(ready.completion.await()).totalItems)
+            assertEquals(initial.committedSyncVersion, ready.committedSyncVersion)
+            assertEquals(initial.committedSyncVersion, metadata().committedSyncVersion)
+            assertTrue(metadata().lastReservedSyncVersion > initial.lastReservedSyncVersion)
+            assertEquals(before, db.cachedItemDao().getBySource(type, key))
+        }
+    }
+
+    @Test
+    fun forcedJoinerReadsCommittedRowsWhileIdenticalScanIsSuspended() = runBlocking {
+        withTimeout(15_000) {
+            val files = List(50) { "$it.jpg" }
+            first.scan { emit -> files.forEach { emit(it) } }.getOrThrow()
+            val before = metadata()
+            val paused = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val owner = first.ensureCacheReady(source, true, listing { emit ->
+                emit(files.first())
+                paused.complete(Unit)
+                resume.await()
+                files.drop(1).forEach { emit(it) }
+            }, forceRefresh = true).getOrThrow()
+            try {
+                paused.await()
+                val joined = first.ensureCacheReady(
+                    source, true, listing { error("Duplicate scan") }, forceRefresh = true,
+                ).getOrThrow()
+                assertSame(owner.completion, joined.completion)
+                assertEquals(before.committedSyncVersion, joined.committedSyncVersion)
+                assertEquals(files.size, second.countMedia(type, key, false, joined.committedSyncVersion))
+                assertEquals(files.size, db.cachedItemDao().countBySource(type, key))
+            } finally {
+                resume.complete(Unit)
+            }
+            assertIs<CacheSyncResult.Completed>(owner.completion.await())
+            assertEquals(before.committedSyncVersion, metadata().committedSyncVersion)
+        }
+    }
+
+    @Test
+    fun cacheHitsAndChangedScansLeaveOldRowsUntouched() = runBlocking {
+        first.scan { it("base.jpg") }.getOrThrow()
+        val dao = db.cachedItemDao()
+        val row = dao.getBySource(type, key).single().copy(lastAccessed = 1)
+        dao.deleteBySource(type, key)
+        dao.insertOrIgnore(listOf(row))
+        first.ensureCacheReady(source, true, listing { error("Expected a cache hit") }).getOrThrow()
+        assertEquals(row, dao.getBySource(type, key).single())
+        second.scan { it("new.jpg") }.getOrThrow()
+        assertEquals(row, dao.getBySourceVersion(type, key, row.syncVersion).single())
+    }
+
+    @Test
+    fun metadataOnlyEditAfterAnIdenticalBatchStillPublishesTheWholeDirectory() = runBlocking {
+        val files = listOf("a.jpg", "b.jpg", "c.jpg")
+        first.scan { emit -> files.forEach { emit(it) } }.getOrThrow()
+        val previous = metadata().committedSyncVersion
+        val repository = listing(extra = { name ->
+            if (name == "b.jpg") mapOf("etag" to "new") else null
+        }) { emit -> files.forEach { emit(it) } }
+        val ready = second.ensureCacheReady(source, true, repository, forceRefresh = true).getOrThrow()
+        assertEquals(3, assertIs<CacheSyncResult.Completed>(ready.completion.await()).totalItems)
+        val current = metadata().committedSyncVersion
+        assertTrue(current > previous)
+        assertEquals(files, db.cachedItemDao().getBySourceVersion(type, key, current).map { it.name })
+        assertEquals(MediaDiff(modified = setOf("/album/b.jpg")), first.mediaDiff(type, key, previous, current, false))
+    }
+
+    @Test
+    fun aSupersededPrefixCannotCommitOrCopyOverANewerListing() = runBlocking {
+        withTimeout(15_000) {
+            first.scan { emit -> emit("a.jpg"); emit("b.jpg") }.getOrThrow()
+            val matched = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val older = async {
+                first.scan { emit ->
+                    emit("a.jpg")
+                    matched.complete(Unit)
+                    resume.await()
+                    emit("late.jpg")
+                }
+            }
+            matched.await()
+            second.scan { emit -> emit("a.jpg"); emit("new.jpg") }.getOrThrow()
+            val committed = metadata()
+            resume.complete(Unit)
+            assertEquals(listOf("a.jpg", "new.jpg"), older.await().getOrThrow().map { it.fileName })
+            assertEquals(committed, metadata())
+            assertEquals(listOf("a.jpg", "a.jpg", "b.jpg", "new.jpg"), names())
+        }
+    }
+
+    @Test
+    fun aFailedScanAfterMatchingSeveralBatchesDoesNotPublishThePrefix() = runBlocking {
+        first.scan { emit -> emit("a.jpg"); emit("b.jpg"); emit("c.jpg") }.getOrThrow()
+        val previous = metadata()
+        val before = db.cachedItemDao().getBySource(type, key)
+        val result = second.ensureCacheReady(
+            source, true, listing { emit ->
+                emit("a.jpg")
+                emit("b.jpg")
+                error("unreadable subdirectory")
+            }, forceRefresh = true,
+        ).getOrThrow()
+        assertIs<CacheSyncResult.Failed>(result.completion.await())
+        assertEquals(previous.committedSyncVersion, result.committedSyncVersion)
+        assertEquals(before, db.cachedItemDao().getBySource(type, key))
+    }
+
+    @Test
+    fun matchingPrefixHandlesAppendsTailDeletionAndDuplicatePaths() = runBlocking {
+        first.scan { emit -> emit("a.jpg"); emit("b.jpg") }.getOrThrow()
+        suspend fun checkListing(input: List<String>) {
+            val expected = input.distinct()
+            val files = first.scan { emit -> input.forEach { emit(it) } }.getOrThrow()
+            assertEquals(expected, files.map { it.fileName })
+            val latest = metadata()
+            assertEquals(expected.size, latest.totalItems)
+            assertEquals(expected.sorted(), db.cachedItemDao()
+                .getBySourceVersion(type, key, latest.committedSyncVersion).map { it.name })
+        }
+        checkListing(listOf("a.jpg", "b.jpg", "c.jpg"))
+        checkListing(listOf("a.jpg", "b.jpg"))
+        checkListing(listOf("a.jpg", "a.jpg", "b.jpg", "d.jpg"))
+        checkListing(emptyList())
+    }
+
+    @Test
+    fun aStaleMigratedCountCannotHideATailDeletion() = runBlocking {
+        first.scan { emit -> emit("a.jpg"); emit("b.jpg") }.getOrThrow()
+        val before = metadata()
+        // The v3 migration merged rows from interrupted scans without recounting them.
+        db.cacheMetadataDao().insertOrReplace(before.copy(totalItems = 1))
+
+        second.scan { it("a.jpg") }.getOrThrow()
+        val current = metadata()
+        assertEquals(1, current.totalItems)
+        val files = db.cachedItemDao().getBySourceVersion(type, key, current.committedSyncVersion)
+        assertEquals(listOf("a.jpg"), files.map { it.name })
+        assertEquals(
+            MediaDiff(removed = setOf("/album/b.jpg")),
+            first.mediaDiff(type, key, before.committedSyncVersion, current.committedSyncVersion, false),
+        )
+    }
+
+    @Test
+    fun interruptedBatchesArePurgedEvenIfTheNextDirectoryReadFails() = runBlocking {
+        first.scan { it("grace.jpg") }.getOrThrow()
+        first.scan { it("current.jpg") }.getOrThrow()
+        val current = metadata()
+        val dao = db.cachedItemDao()
+        val row = dao.getBySourceVersion(type, key, current.committedSyncVersion).single()
+        val abandoned = current.committedSyncVersion + 100
+        dao.insertOrIgnore(List(3) { row.copy(id = 0, syncVersion = abandoned + it) })
+        db.cacheMetadataDao().insertOrReplace(current.copy(
+            status = CacheMetadata.STATUS_UPDATING,
+            lastReservedSyncVersion = abandoned + 2,
+        ))
+        val other = source.copy(host = "other-nas")
+        first.scan(other) { it("other.jpg") }.getOrThrow()
+        val fallback = second.scan { emit ->
+            emit("partial.jpg")
+            error("unreadable subdirectory")
+        }
+        assertEquals(listOf("current.jpg"), fallback.getOrThrow().map { it.fileName })
+        assertTrue(metadata().lastReservedSyncVersion > abandoned + 2)
+        assertEquals(listOf("current.jpg", "grace.jpg"), names())
+        assertEquals("other.jpg", dao.getBySource(type, first.resolveSourceKey(other, true)).single().name)
+    }
 
     @Test
     fun lateSuccessCannotReplaceNewerCommit() = finishAfterNewerCommit(fail = false)
@@ -143,6 +327,9 @@ class NetworkFileCacheServiceSharedDatabaseTest {
                 emit("winner.jpg")
                 resume.complete(Unit)
                 lostReservation.await()
+                if (snapshot != null) {
+                    assertEquals(50, first.countMedia(type, key, false, snapshot.committedSyncVersion))
+                }
                 // Neither the initial load nor an already-visible preview should
                 // report terminal failure while no committed version exists.
                 assertNull(withTimeoutOrNull(1_000) {

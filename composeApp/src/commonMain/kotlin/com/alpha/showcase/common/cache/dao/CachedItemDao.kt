@@ -121,14 +121,50 @@ interface CachedItemDao {
     )
     suspend fun deleteBySourceAndSyncVersion(sourceType: String, sourceKey: String, syncVersion: Long)
 
+    // A new reservation supersedes uncommitted batches in the same transaction.
+    // Keep the immediately preceding cold preview until its reader can hand off.
     @Query(
         """
-        UPDATE cached_items
-        SET last_accessed = :accessedAt
+        DELETE FROM cached_items
         WHERE source_type = :sourceType AND source_key = :sourceKey
+          AND sync_version > :committedVersion AND sync_version != :previewVersion
         """
     )
-    suspend fun updateLastAccessed(sourceType: String, sourceKey: String, accessedAt: Long)
+    suspend fun deleteAbandonedBatches(
+        sourceType: String, sourceKey: String, committedVersion: Long, previewVersion: Long,
+    )
+
+    // Seek past the last matched row. OFFSET would re-read the whole prefix on
+    // every batch. SQLite stores the row id after the source/key index columns.
+    @Query(
+        """
+        SELECT * FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey
+          AND sync_version = :syncVersion AND id > :afterId
+        ORDER BY id LIMIT :limit
+        """
+    )
+    suspend fun nextListingBatch(
+        sourceType: String, sourceKey: String, syncVersion: Long, afterId: Long, limit: Int,
+    ): List<CachedItem>
+
+    @Query(
+        """
+        INSERT INTO cached_items (
+            source_type, source_key, parent_path, name, path, is_directory, size, mime_type,
+            media_kind, modified_time, created_at, last_accessed, is_recursive, metadata, sync_version, shuffle_key
+        )
+        SELECT source_type, source_key, parent_path, name, path, is_directory, size, mime_type,
+            media_kind, modified_time, created_at, last_accessed, is_recursive, metadata, :newVersion, shuffle_key
+        FROM cached_items
+        WHERE source_type = :sourceType AND source_key = :sourceKey
+          AND sync_version = :oldVersion AND id > :afterId AND id <= :throughId
+        ORDER BY id
+        """
+    )
+    suspend fun copyListingPrefix(
+        sourceType: String, sourceKey: String, oldVersion: Long, newVersion: Long, afterId: Long, throughId: Long,
+    )
 
     @Query(
         """
@@ -489,6 +525,52 @@ interface CachedItemDao {
         path: String,
         snapshotMaxId: Long?,
     ): Int
+
+    // Find the next surviving media path in the OLD order. Rows after the
+    // removed anchor sort first, then rows before it for wraparound. Comparing
+    // the path as well as the rank preserves ties in all five playback orders.
+    // The caller looks up just this path in the new order, even for a long gap.
+    @Query(
+        """
+        WITH old_order AS (
+            SELECT path, CASE
+                WHEN :multiplier IS NOT NULL THEN ((shuffle_key * :multiplier) & 2147483647)
+                WHEN :byDate THEN modified_time
+                ELSE name
+            END AS sort_value
+            FROM cached_items
+            WHERE source_type = :sourceType AND source_key = :sourceKey AND sync_version = :oldVersion
+              AND is_directory = 0 AND media_kind BETWEEN 1 AND :maxMediaKind
+        )
+        SELECT prior.path
+        FROM old_order AS anchor
+        JOIN cached_items AS live ON live.source_type = :sourceType AND live.source_key = :sourceKey
+            AND live.sync_version = :newVersion AND live.is_directory = 0
+            AND live.media_kind BETWEEN 1 AND :maxMediaKind
+        JOIN old_order AS prior ON prior.path = live.path
+        WHERE anchor.path = :path
+        ORDER BY
+            CASE WHEN :descending
+                THEN (prior.sort_value COLLATE NOCASE, prior.path) > (anchor.sort_value, anchor.path)
+                ELSE (prior.sort_value COLLATE NOCASE, prior.path) < (anchor.sort_value, anchor.path)
+            END,
+            CASE WHEN :descending THEN prior.sort_value END COLLATE NOCASE DESC,
+            CASE WHEN :descending THEN prior.path END DESC,
+            prior.sort_value COLLATE NOCASE, prior.path
+        LIMIT 1
+        """
+    )
+    suspend fun nextSurvivingMediaPath(
+        sourceType: String,
+        sourceKey: String,
+        oldVersion: Long,
+        newVersion: Long,
+        maxMediaKind: Int,
+        path: String,
+        byDate: Boolean,
+        descending: Boolean,
+        multiplier: Long?,
+    ): String?
 
     // --- Stable-key ordinal lookup (re-anchor after a refresh) ---
     // A pager that must keep showing the SAME media across a refresh resolves the

@@ -9,6 +9,7 @@ import com.alpha.showcase.common.cache.entity.CACHED_ITEM_MEDIA_KIND_IMAGE
 import com.alpha.showcase.common.cache.entity.CacheMetadata
 import com.alpha.showcase.common.cache.entity.CachedItem
 import com.alpha.showcase.common.networkfile.model.NetworkFile
+import com.alpha.showcase.common.networkfile.storage.remote.Smb
 import com.alpha.showcase.common.networkfile.storage.remote.UnSplashSource
 import com.alpha.showcase.common.repo.BatchSourceRepository
 import java.util.concurrent.CopyOnWriteArrayList
@@ -76,6 +77,44 @@ class NetworkFileCacheServiceInitialReadTest {
         seedCache(CacheMetadata.STATUS_VALID, committedVersion = 303L)
 
         assertNoCachedItemSelectBeforeRepositoryEntry(forceRefresh = true)
+    }
+
+    @Test
+    fun aLateDirectoryChangeCopiesTheMatchedPrefixInBoundedBatches() = runBlocking {
+        val smb = Smb(host = "nas", user = "guest", passwd = "", name = "album", path = "/album")
+        val files = List(418) { i ->
+            NetworkFile(smb, "/album/$i.jpg", "$i.jpg", false, 1, "image/jpeg", "1")
+        }
+        suspend fun scan(vararg batches: List<NetworkFile>) {
+            val repo = object : BatchSourceRepository<Smb, NetworkFile> {
+                override suspend fun streamItems(
+                    remoteApi: Smb, recursive: Boolean, filter: ((NetworkFile) -> Boolean)?,
+                    batchSize: Int, onBatch: suspend (List<NetworkFile>) -> Unit,
+                ): Result<Long> {
+                    batches.forEach { onBatch(it) }
+                    return Result.success(batches.sumOf { it.size.toLong() })
+                }
+            }
+            service.getOrLoad(smb, true, null, repo, forceRefresh = true).getOrThrow()
+        }
+
+        // Ignored duplicates leave gaps in row ids. Directory callbacks can be
+        // smaller or larger than the cache's 200-row copy window.
+        scan(files.take(417).flatMap { listOf(it, it) })
+        val type = service.resolveSourceType(smb)
+        val key = service.resolveSourceKey(smb, true)
+        suspend fun checkRows(count: Int) {
+            val version = checkNotNull(service.resolveCommittedSyncVersion(type, key))
+            val rows = db.cachedItemDao().getBySourceVersion(type, key, version).sortedBy { it.id }
+            assertEquals(files.take(count).map { it.path }, rows.map { it.path })
+            assertEquals(3, recordingDriver.prefixCopyCount())
+        }
+        recordingDriver.clear()
+        scan(files.take(53), files.subList(53, 417), files.takeLast(1))
+        checkRows(418)
+        recordingDriver.clear()
+        scan(files.take(417))
+        checkRows(417)
     }
 
     @Test
@@ -401,6 +440,15 @@ class NetworkFileCacheServiceInitialReadTest {
 
         fun mediaDiffCount(): Int = statements.count {
             normalizeSql(it).contains("left join cached_items as other")
+        }
+
+        fun successorQueryCount(): Int = statements.count {
+            normalizeSql(it).contains("from old_order as anchor")
+        }
+
+        fun prefixCopyCount(): Int = statements.count {
+            val normalized = normalizeSql(it)
+            normalized.startsWith("insert into cached_items ") && normalized.contains(" from cached_items ")
         }
 
         fun cachedItemSelects(): List<String> = statements.filter {

@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPFile
+import java.util.Calendar
 import java.util.Vector
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -18,6 +19,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class FtpSourceConcurrencyTest {
@@ -25,6 +27,47 @@ class FtpSourceConcurrencyTest {
 
     @BeforeTest fun setup() {
         RConfig.initEnCryptAndDecrypt({ it }, { it }, { it }, { it })
+    }
+
+    @Test fun missingFtpTimestampKeepsTheSamePhotoAcrossRefreshAndBrowsing() = runBlocking {
+        val repo = photoListing(size = 123, modified = null)
+        val first = repo.getItems(ftp).getOrThrow().single()
+        assertEquals("", first.modTime)
+        val snapshots = listOf(
+            repo.getItems(ftp).getOrThrow().single(),
+            repo.getItems(ftp, recursive = true).getOrThrow().single(),
+            repo.getFileDirItems(ftp).getOrThrow().single(),
+        )
+        for (file in snapshots) {
+            assertEquals(first, file)
+            assertEquals(networkImageCacheKey(first), networkImageCacheKey(file))
+        }
+    }
+
+    @Test fun ftpCacheKeyTracksSizeAndReportedModificationTime() = runBlocking {
+        suspend fun photo(size: Long, modified: Long?) =
+            photoListing(size, modified).getItems(ftp, recursive = true).getOrThrow().single()
+
+        val undated = photo(123, null)
+        val resized = photo(124, null)
+        assertEquals("", resized.modTime)
+        assertNotEquals(networkImageCacheKey(undated), networkImageCacheKey(resized))
+        val dated = photo(124, 1_700_000_000_000L)
+        assertEquals("1700000000000", dated.modTime)
+        assertEquals(dated, photo(124, 1_700_000_000_000L))
+        assertNotEquals(networkImageCacheKey(resized), networkImageCacheKey(dated))
+        assertNotEquals(networkImageCacheKey(dated), networkImageCacheKey(photo(124, 1_700_000_001_000L)))
+    }
+
+    private fun photoListing(size: Long, modified: Long?) = NativeFtpSourceRepo {
+        ScriptedFtp {
+            226 to arrayOf(FTPFile().apply {
+                name = "still.jpg"
+                type = FTPFile.FILE_TYPE
+                this.size = size
+                timestamp = modified?.let { millis -> Calendar.getInstance().apply { timeInMillis = millis } }
+            })
+        }
     }
 
     @Test fun failedLoginDoesNotStartAnFtpListing() = runBlocking {

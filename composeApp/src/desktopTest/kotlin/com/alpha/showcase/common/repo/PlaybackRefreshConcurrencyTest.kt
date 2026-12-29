@@ -60,6 +60,46 @@ class PlaybackRefreshConcurrencyTest {
 
     private fun PagingPlayItems.photo() = (this[0] as NetworkFile).fileName
 
+    @Test fun aSingleRemovalInALoadedPageUsesItsPositionAndWrapsWithoutJoiningTheAlbum() = runBlocking {
+        photos = { scan ->
+            when (scan) {
+                0 -> listOf("a.jpg", "b.jpg", "c.jpg", "d.jpg")
+                1 -> listOf("a.jpg", "c.jpg", "d.jpg")
+                else -> listOf("a.jpg", "c.jpg")
+            }
+        }
+        finish.complete(Unit)
+        manager.ensureCacheReady(source, true).getOrThrow()!!.syncCompletion.await()
+        val page = open(this)
+        val slots = PlaybackSlots(page, 1).apply { index = 1 }
+        driver.clear()
+        page.refreshSource()
+        slots.reconcile()
+        assertEquals("c.jpg", (slots.items.single() as NetworkFile).fileName)
+        slots.advance()
+        assertEquals("d.jpg", (slots.items.single() as NetworkFile).fileName)
+        page.refreshSource()
+        slots.reconcile()
+        assertEquals("a.jpg", (slots.items.single() as NetworkFile).fileName)
+        assertEquals(0, driver.successorQueryCount())
+    }
+
+    @Test fun removingALargeFolderFindsSurvivorsWithoutPagingThroughDeletedFiles() = runBlocking {
+        val original = List(2_000) { "photo-${it.toString().padStart(4, '0')}.jpg" }
+        photos = { if (it == 0) original else listOf("added.jpg") + original.takeLast(8) }
+        finish.complete(Unit)
+        manager.ensureCacheReady(source, true).getOrThrow()!!.syncCompletion.await()
+        val page = open(this)
+        val slots = PlaybackSlots(page, 4)
+        page.refreshSource()
+        driver.clear()
+        slots.reconcile()
+        assertEquals(original.takeLast(8).take(4), slots.items.map { (it as NetworkFile).fileName })
+        assertTrue(driver.successorQueryCount() > 0)
+        val pages = driver.cachedItemSelects().count { it.contains("OFFSET", ignoreCase = true) }
+        assertEquals(0, pages, "Resolving a removed image must not materialize any old media pages")
+    }
+
     @Test fun exitSwitchAndReentryOnlyPublishToTheActiveSource() = runBlocking {
         withTimeout(10_000) {
             val session = Job(coroutineContext[Job])
@@ -137,6 +177,55 @@ class PlaybackRefreshConcurrencyTest {
                 assertEquals("2.jpg", page.photo())
                 assertEquals(1, page.generation)
             } finally {
+                second.shutdownBackgroundRefreshes()
+            }
+        }
+    }
+
+    @Test fun supersededEmptyListingCannotClearThePlayingPage() = checkSupersededListing(emptyList())
+
+    @Test fun supersededNonEmptyListingCannotReplaceThePlayingPage() = checkSupersededListing(listOf("late.jpg"))
+
+    private fun checkSupersededListing(superseded: List<String>) = runBlocking {
+        withTimeout(10_000) {
+            photos = { scan ->
+                when (scan) {
+                    0 -> listOf("playing.jpg")
+                    1 -> superseded
+                    4 -> emptyList()
+                    else -> listOf("new.jpg")
+                }
+            }
+            finish.complete(Unit)
+            manager.ensureCacheReady(source, true).getOrThrow()!!.syncCompletion.await()
+            val ui = StandardTestDispatcher()
+            val session = CoroutineScope(ui)
+            val second = NetworkFileCacheService(db)
+            try {
+                val page = open(session)
+                ui.scheduler.runCurrent()
+                driver.clear()
+                // Hold the page dispatcher after counting the soon-to-be superseded version.
+                val pending = launch { page.refreshSource() }
+                while (driver.mediaDiffCount() == 0) delay(5)
+                second.ensureCacheReady(source, true, Listing(), forceRefresh = true)
+                    .getOrThrow().completion.await()
+                suspend fun drain(refresh: Job) {
+                    while (!refresh.isCompleted) {
+                        ui.scheduler.runCurrent()
+                        delay(5)
+                    }
+                }
+                drain(pending)
+                assertEquals(0, page.generation)
+                assertEquals("playing.jpg", page.photo())
+                drain(launch { page.refreshSource() })
+                assertEquals("new.jpg", page.photo())
+                drain(launch { page.refreshSource() })
+                assertEquals(0, page.totalCount, "A current empty listing must still be published")
+            } finally {
+                session.cancel()
+                ui.scheduler.runCurrent()
                 second.shutdownBackgroundRefreshes()
             }
         }

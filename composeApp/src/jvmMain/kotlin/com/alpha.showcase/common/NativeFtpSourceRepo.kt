@@ -108,6 +108,11 @@ class NativeFtpSourceRepo(
         return files
     }
 
+    // A missing LIST timestamp must not make an unchanged photo look new on every scan.
+    // The cache key still includes the path and size when the server omits this field.
+    private val FTPFile.modTime: String
+        get() = timestamp?.timeInMillis?.toString().orEmpty()
+
     private suspend fun FTPClient.listFiles(remoteApi: Ftp, path: String): List<NetworkFile> {
         val files = mutableListOf<NetworkFile>()
         
@@ -131,7 +136,7 @@ class NativeFtpSourceRepo(
                         false,
                         ftpFile.size,
                         ftpFile.name.getExtension(),
-                        ftpFile.timestamp?.timeInMillis?.toString() ?: System.currentTimeMillis().toString()
+                        ftpFile.modTime
                     )
                     files.add(networkFile)
                 }
@@ -168,7 +173,7 @@ class NativeFtpSourceRepo(
                         false,
                         ftpFile.size,
                         ftpFile.name.getExtension(),
-                        ftpFile.timestamp?.timeInMillis?.toString() ?: System.currentTimeMillis().toString()
+                        ftpFile.modTime
                     )
                     allFiles.add(networkFile)
                 }
@@ -202,7 +207,7 @@ class NativeFtpSourceRepo(
                     ftpFile.isDirectory,
                     ftpFile.size,
                     if (ftpFile.isDirectory) "" else ftpFile.name.getExtension(),
-                    ftpFile.timestamp?.timeInMillis?.toString() ?: System.currentTimeMillis().toString()
+                    ftpFile.modTime
                 )
                 files.add(networkFile)
             }

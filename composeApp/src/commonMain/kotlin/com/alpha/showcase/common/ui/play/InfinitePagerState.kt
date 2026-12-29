@@ -218,14 +218,15 @@ class InfinitePagerController internal constructor(
         val newSize = data.size.coerceAtLeast(1)
 
         // Keep the virtual page fixed and map it to the shown item's new position.
-        var resolvedIndex = shownItem?.let { data.indexOfLoaded(it) }
+        val oldIndex = indexFor(page, oldSize)
+        var resolvedIndex = data.indexOfAnchor(shownItem, oldIndex, adoptedGeneration)
         if (resolvedIndex == null && shownItem != null) {
             // Right after a refresh the fresh cache usually holds only page 0, so
             // an item that lived on another page cannot be found in memory. Ask
             // the BACKING STORE for the item's real index under the refreshed
             // ordering (stable media key): a numeric-modulo guess would wait on an
             // unrelated page and unfreeze onto a different image.
-            val located = data.locate(shownItem) ?: data.successorOf(shownItem)
+            val located = data.locate(shownItem) ?: data.successorOf(shownItem, oldIndex, adoptedGeneration)
             // Re-validate after the suspension: a newer refresh (G2) may have
             // landed or the user may have started a new gesture while the DB
             // lookup ran; scrolling/unfreezing against that stale plan would jump.
@@ -258,7 +259,7 @@ class InfinitePagerController internal constructor(
                     resolvedIndex = located
                 } else {
                     // The page may have arrived while the lookup was running.
-                    resolvedIndex = data.indexOfLoaded(shownItem) ?: located
+                    resolvedIndex = data.indexOfAnchor(shownItem, oldIndex, adoptedGeneration) ?: located
                 }
             }
         }

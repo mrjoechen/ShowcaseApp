@@ -201,6 +201,41 @@ class NetworkFileCacheServiceLocateIndexTest {
     }
 
     @Test
+    fun nextSurvivorUsesPreviousOrderAndWrapsAcrossTiesForEverySort() = runTest {
+        val source = RssSource("news", "https://example.org/rss")
+        val old = List(24) { i ->
+            val kind = if (i % 5 == 0) CACHED_ITEM_MEDIA_KIND_VIDEO else CACHED_ITEM_MEDIA_KIND_IMAGE
+            row(if (i % 3 == 0) "Photo" else "photo", "p/$i", (i % 4).toLong(), kind)
+                .copy(shuffleKey = i % 7)
+        }
+        val surviving = old.filterIndexed { i, _ -> i % 3 == 1 }.map {
+            it.copy(name = "renamed", modifiedTime = 123, syncVersion = version + 1)
+        }
+        db.cachedItemDao().insertOrIgnore(old + surviving +
+            row("added", "p/new", 0).copy(syncVersion = version + 1))
+        for (video in listOf(false, true)) {
+            for (sort in 0..4) {
+                val seed = if (sort == 0) 413L else null
+                suspend fun paths(v: Long) = service.loadMediaPage(
+                    source, sourceType, sourceKey, video, sort, 0, 100, v, shuffleSeed = seed,
+                ).map { it.path }
+                val before = paths(version)
+                val after = paths(version + 1).toSet()
+                for ((i, path) in before.withIndex()) {
+                    if (path in after) continue
+                    val expected = (before.drop(i + 1) + before.take(i)).first { it in after }
+                    assertEquals(
+                        expected,
+                        service.nextSurvivingMediaPath(sourceType, sourceKey, version, version + 1,
+                            video, sort, path, seed),
+                        "sort=$sort video=$video removed=$path",
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun ordinalAgreesWithPagedOrderingForEverySortAndMediaFilter() = runTest {
         seed()
         for (supportVideo in listOf(false, true)) {

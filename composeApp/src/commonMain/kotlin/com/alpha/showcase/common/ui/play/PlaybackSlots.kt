@@ -16,25 +16,30 @@ internal suspend fun PagingPlayItems.observeGridAnchor(
     onShift: (Int) -> Unit,
 ) {
     var previousGeneration = generation
-    var anchor = peekLoaded(index())
+    var previousIndex = index()
+    var anchor = peekLoaded(previousIndex)
     snapshotFlow {
         val position = index()
         Triple(generation, position, peekLoaded(position))
     }.collect { (revision, position, item) ->
         if (revision == previousGeneration || isEmpty) {
             anchor = item
+            previousIndex = position
         } else {
             val interaction = interactionVersion()
-            val target = indexOfLoaded(anchor) ?: locate(anchor) ?: successorOf(anchor)
+            val target = indexOfAnchor(anchor, previousIndex, previousGeneration)
+                ?: locate(anchor) ?: successorOf(anchor, previousIndex, previousGeneration)
             if (generation != revision) return@collect
             val current = index()
             if (interactionVersion() != interaction) {
                 // Scrolling during the lookup already selected a tile in this revision.
                 anchor = peekLoaded(current)
+                previousIndex = current
             } else {
                 val next = target ?: position.coerceIn(0, size - 1)
                 if (next != current) onShift(next)
                 anchor = peekLoaded(next)
+                previousIndex = next
             }
         }
         previousGeneration = revision
@@ -126,12 +131,14 @@ internal class PlaybackSlots(private val data: PagingPlayItems, count: Int) {
                 }
                 continue
             }
-            val index = data.indexOfLoaded(old.item) ?: data.locate(old.item)
+            val index = data.indexOfAnchor(old.item, old.index, old.generation) ?: data.locate(old.item)
             if (generation != data.generation) return
             if (slots[i] !== old) continue // A manual step won the race with the lookup.
             when {
                 index == null -> removed += i
-                data.peekLoaded(index) != null -> slots[i] = slotAt(data.indexOfLoaded(old.item) ?: index)
+                data.peekLoaded(index) != null -> slots[i] = slotAt(
+                    data.indexOfAnchor(old.item, old.index, old.generation) ?: index
+                )
                 else -> slots[i] = pendingSlot(index, old.item, preserveIdentity = true)
             }
         }
@@ -140,7 +147,7 @@ internal class PlaybackSlots(private val data: PagingPlayItems, count: Int) {
         for (i in removed) {
             val old = slots[i]
             if (old.generation == generation) continue
-            val next = data.successorOf(old.item)
+            val next = data.successorOf(old.item, old.index, old.generation)
             if (data.generation != generation) return
             if (slots[i] !== old) continue
             val target = availableIndex(next ?: (old.index % data.size), occupied)

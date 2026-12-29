@@ -47,8 +47,11 @@ class PlaybackSourceRefreshTest {
         val before = DataWithType(photo, "jpg")
         val renamed = DataWithType(photo.copy(fileName = "after.jpg"), "jpg")
         assertEquals(stableMediaKey(before), stableMediaKey(renamed))
-        val successor = listSuccessors(listOf("removed", before, "last"), listOf("last", renamed))
-        assertEquals(1, successor("removed"))
+        val items = PagingPlayItems.fromList(listOf("removed", before, "last"), backgroundScope)
+        val slots = PlaybackSlots(items, 1)
+        items.publishSourceRefresh { PreparedPagingRefresh(2, listOf("last", renamed), { true }) }
+        slots.reconcile()
+        assertEquals(renamed, slots.items.single())
     }
 
     @Test

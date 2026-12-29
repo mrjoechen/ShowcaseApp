@@ -47,6 +47,10 @@ import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 private const val DEFAULT_SYNC_BATCH_SIZE = 200
+// Persisted SortRule values shared by paging, anchor lookup and successor lookup.
+private const val SORT_NAME_DESC = 2
+private const val SORT_DATE_ASC = 3
+private const val SORT_DATE_DESC = 4
 private const val REFRESH_RETRY_DELAY_MS = 5 * 60 * 1000L
 private const val MIN_READY_COUNT = 50
 private const val EARLY_RETURN_POLL_INTERVAL_MS = 300L
@@ -173,8 +177,8 @@ class NetworkFileCacheService(
     private class SyncRun(
         val completion: CompletableDeferred<CacheSyncResult> = CompletableDeferred(),
         var activeVersion: Long? = null,
-        // A known committed fallback, captured either on an AlreadyFresh decision
-        // or when another process superseded this scan before settlement.
+        // Existing pin retained by a fresh cache hit, an identical directory
+        // scan or a superseded scan falling back to a concurrent commit.
         var reusedCommittedVersion: Long? = null,
         // Any forceRefresh joiner upgrades the shared run before the owner decides
         // whether it may settle as AlreadyFresh. Guarded by refreshLock.
@@ -251,7 +255,7 @@ class NetworkFileCacheService(
      * Runs [block] inside a single writer transaction: either every statement in it
      * commits, or none do. DAO calls made within the block join the transaction via
      * the coroutine context. The cache-switch steps (metadata commit + old-version
-     * cleanup + access-time touch) must be atomic — individually they can leave
+     * cleanup) must be atomic — individually they can leave
      * metadata pointing at deleted rows, or trip the catch-side rollback into
      * deleting an already-committed new version.
      */
@@ -296,7 +300,6 @@ class NetworkFileCacheService(
         if (!forceRefresh && !migratedLegacyCache) {
             val cacheFresh = isCacheFresh(metadata, configHash, now)
             if (cacheFresh) {
-                itemDao.updateLastAccessed(sourceType, sourceKey, now)
                 val freshFiles = initialCommittedVersion?.let { version ->
                     loadVersionFiles(remoteApi, sourceType, sourceKey, version)
                 } ?: emptyList()
@@ -313,7 +316,6 @@ class NetworkFileCacheService(
                 !knownEmptyCache && itemDao.hasAnyBySourceVersion(sourceType, sourceKey, version)
             } == true
             if (hasDisplayableRows || knownEmptyCache) {
-                itemDao.updateLastAccessed(sourceType, sourceKey, now)
                 launchBackgroundRefresh(
                     remoteApi = remoteApi,
                     recursive = recursive,
@@ -491,7 +493,6 @@ class NetworkFileCacheService(
         val committedVersion = latestMetadata?.committedSyncVersion?.takeIf { it > 0 }
             ?: return false
         beforeAlreadyFreshSettlementForTest?.invoke()
-        itemDao.updateLastAccessed(sourceType, sourceKey, checkedAt)
 
         // Re-check and mark the no-op decision under the SAME registry lock used
         // by joiners. A force request can neither slip between this check and the
@@ -646,11 +647,12 @@ class NetworkFileCacheService(
         val now = currentTimeMillis()
         // A migrated source may have committed-empty metadata or abandoned
         // rows newer than its metadata. Neither alone is a sufficient floor.
+        val newestRows = itemDao.maxSyncVersionBySource(sourceType, sourceKey) ?: 0L
         val floor = maxOf(
             now,
             prior?.lastReservedSyncVersion ?: 0L,
             prior?.committedSyncVersion ?: 0L,
-            itemDao.maxSyncVersionBySource(sourceType, sourceKey) ?: 0L,
+            newestRows,
         )
         if (floor == Long.MAX_VALUE) throw CacheSyncGenerationExhaustedException()
         val reservation = CacheMetadata(
@@ -670,6 +672,14 @@ class NetworkFileCacheService(
             committedSyncVersion = prior?.takeIf { it.hasDisplayableCache() }?.committedSyncVersion ?: 0L,
             lastReservedSyncVersion = floor + 1,
         )
+        if (newestRows > reservation.committedSyncVersion) {
+            // The writer lock makes superseding and removing unfinished batches
+            // atomic. The committed pin and any older grace version stay intact.
+            val preview = prior?.takeIf {
+                it.status == CacheMetadata.STATUS_UPDATING && it.committedSyncVersion == 0L
+            }?.lastReservedSyncVersion ?: 0L
+            itemDao.deleteAbandonedBatches(sourceType, sourceKey, reservation.committedSyncVersion, preview)
+        }
         reservation.copy(id = metadataDao.insertOrReplace(reservation))
     }
 
@@ -677,14 +687,79 @@ class NetworkFileCacheService(
         this != null && id == reservation.id && status == CacheMetadata.STATUS_UPDATING &&
             lastReservedSyncVersion == reservation.lastReservedSyncVersion
 
+    private suspend fun checkReservation(reservation: CacheMetadata) {
+        val current = metadataDao.getBySource(reservation.sourceType, reservation.sourceKey)
+        if (!current.ownsSync(reservation)) throw SupersededCacheSyncException()
+    }
+
     // Check and write under the same transaction. The network traversal itself
     // never holds the writer connection.
     private suspend fun <R> withReservedWrite(reservation: CacheMetadata, block: suspend () -> R): R =
         withCacheTransaction {
-            val current = metadataDao.getBySource(reservation.sourceType, reservation.sourceKey)
-            if (!current.ownsSync(reservation)) throw SupersededCacheSyncException()
+            checkReservation(reservation)
             block()
         }
+
+    // A stable directory scan can reuse all committed rows. Insertion order is
+    // only a shortcut: any mismatch (including reordering) takes the normal
+    // versioned write path. No list of the already verified files is retained.
+    private inner class DirectoryPrefix(private val reservation: CacheMetadata) {
+        private var lastId = 0L
+        private val copyEnds = mutableListOf<Long>()
+        private var pendingRows = 0
+
+        suspend fun matches(batch: List<CachedItem>): Boolean {
+            // Stop superseded scans without taking the writer lock on a match.
+            // Both staging and final publication recheck ownership transactionally.
+            checkReservation(reservation)
+            val previous = itemDao.nextListingBatch(
+                reservation.sourceType, reservation.sourceKey, reservation.committedSyncVersion, lastId, batch.size,
+            )
+            if (previous.size != batch.size) return false
+            for (i in batch.indices) {
+                val incoming = batch[i]
+                val normalized = previous[i].copy(
+                    id = incoming.id,
+                    createdAt = incoming.createdAt,
+                    lastAccessed = incoming.lastAccessed,
+                    syncVersion = incoming.syncVersion,
+                )
+                if (normalized != incoming) return false
+            }
+            // Keep one id per copy window, only after the whole callback
+            // matched. Gaps in ids and variable-sized callbacks are normal.
+            for (row in previous) {
+                pendingRows++
+                if (pendingRows == DEFAULT_SYNC_BATCH_SIZE) {
+                    copyEnds += row.id
+                    pendingRows = 0
+                }
+            }
+            lastId = previous.last().id
+            return true
+        }
+
+        // Migrated metadata can undercount a merged listing. Check the actual
+        // last row so an otherwise matching scan can still delete the old tail.
+        suspend fun coversListing(): Boolean = lastId == itemDao.snapshotMaxId(
+            reservation.sourceType, reservation.sourceKey, reservation.committedSyncVersion,
+        )
+
+        suspend fun stage() {
+            if (lastId == 0L) return
+            // A same-table INSERT SELECT buffers its result in SQLite. Limit
+            // each statement while staying in the caller's writer transaction.
+            if (copyEnds.lastOrNull() != lastId) copyEnds += lastId
+            var afterId = 0L
+            for (throughId in copyEnds) {
+                itemDao.copyListingPrefix(
+                    reservation.sourceType, reservation.sourceKey,
+                    reservation.committedSyncVersion, reservation.lastReservedSyncVersion, afterId, throughId,
+                )
+                afterId = throughId
+            }
+        }
+    }
 
     private suspend fun <T : RemoteApi> syncCache(
         remoteApi: T,
@@ -711,6 +786,9 @@ class NetworkFileCacheService(
         val syncId = syncIdCounter.incrementAndGet()
         val collected = mutableListOf<NetworkFile>()
         var totalItems = 0
+        var prefix = if (reservation.committedSyncVersion > 0L && (remoteApi is Smb || remoteApi is WebDav)) {
+            DirectoryPrefix(reservation)
+        } else null
 
         return try {
             beforeSyncVersionBindForTest?.invoke()
@@ -734,24 +812,25 @@ class NetworkFileCacheService(
                         metadataJson = metadataJson
                     )
                 }
-                val insertResults = withReservedWrite(reservation) {
-                    itemDao.insertOrIgnore(cacheBatch)
+                val accepted = if (prefix?.matches(cacheBatch) == true) {
+                    batch
+                } else {
+                    val results = withReservedWrite(reservation) {
+                        prefix?.stage()
+                        itemDao.insertOrIgnore(cacheBatch)
+                    }
+                    prefix = null
+                    batch.filterIndexed { index, _ -> results[index] != -1L }
                 }
-                val insertedItems = batch.zip(insertResults).mapNotNull { (item, rowId) ->
-                    item.takeIf { rowId != -1L }
-                }
-                // Count only AFTER the insert succeeded: if it throws, the failure
-                // path must not treat never-persisted rows as a committable partial
-                // result (totalItems > 0 with an empty version).
-                totalItems += insertedItems.size
+                totalItems += accepted.size
 
                 _syncStatus.tryEmit(CacheSyncStatus.Syncing(syncId, sourceKey, totalItems))
 
                 if (collectResult) {
                     if (filter == null) {
-                        collected.addAll(insertedItems)
+                        collected.addAll(accepted)
                     } else {
-                        collected.addAll(insertedItems.filter(filter))
+                        collected.addAll(accepted.filter(filter))
                     }
                 }
             }
@@ -760,21 +839,28 @@ class NetworkFileCacheService(
                 throw streamResult.exceptionOrNull() ?: Exception("Stream items failed")
             }
 
-            // Switch and purge atomically. Keep the previous committed generation
-            // as a grace copy for pinned playback and for computing the diff.
+            // A complete match renews only the source metadata. For real changes
+            // keep the previous version for pinned playback and the diff.
             val finishedAt = currentTimeMillis()
+            val unchanged = prefix?.coversListing() == true
             withReservedWrite(reservation) {
+                // The listing may end at a batch boundary before the old tail.
+                if (!unchanged) prefix?.stage()
                 metadataDao.insertOrReplace(
                     reservation.copy(
                         lastUpdated = finishedAt,
                         nextUpdateTime = finishedAt + policy.ttlMillis,
                         totalItems = totalItems,
                         status = CacheMetadata.STATUS_VALID,
-                        committedSyncVersion = syncVersion,
+                        committedSyncVersion = if (unchanged) reservation.committedSyncVersion else syncVersion,
                     )
                 )
-                itemDao.deleteBySourceExceptVersions(sourceType, sourceKey, syncVersion, reservation.committedSyncVersion)
-                itemDao.updateLastAccessed(sourceType, sourceKey, finishedAt)
+                if (!unchanged) {
+                    itemDao.deleteBySourceExceptVersions(sourceType, sourceKey, syncVersion, reservation.committedSyncVersion)
+                }
+            }
+            if (unchanged) {
+                refreshLock.withLock { run.reusedCommittedVersion = reservation.committedSyncVersion }
             }
 
             _syncStatus.tryEmit(CacheSyncStatus.Completed(syncId, sourceKey, totalItems))
@@ -1152,7 +1238,6 @@ class NetworkFileCacheService(
         if (!forceRefresh) {
             val cacheFresh = isCacheFresh(metadata, configHash, now)
             if (cacheFresh) {
-                itemDao.updateLastAccessed(sourceType, sourceKey, now)
                 // A refresh may have JUST been registered (in inFlightRuns)
                 // before it flipped metadata to "updating" — the freshness read
                 // above could be stale. If one is in flight, hand back its real
@@ -1184,7 +1269,6 @@ class NetworkFileCacheService(
             // "No content" or an unpinned read mixing leftover + new rows.
             val hasCache = metadata != null && metadata.hasDisplayableCache()
             if (hasCache) {
-                itemDao.updateLastAccessed(sourceType, sourceKey, now)
                 val run = startOrJoinRefresh(
                     remoteApi = remoteApi,
                     recursive = recursive,
@@ -1292,7 +1376,7 @@ class NetworkFileCacheService(
                         return Result.failure(Exception("Cache sync completed without committed metadata"))
                     terminalRunVersion == null ->
                         return Result.failure(Exception("Cache sync completed without a bound run version"))
-                    committedVersion != terminalRunVersion ->
+                    committedVersion != (terminalReusedVersion ?: terminalRunVersion) ->
                         return Result.failure(
                             Exception("Committed version does not belong to the completed cache sync")
                         )
@@ -1444,6 +1528,23 @@ class NetworkFileCacheService(
         return MediaDiff(added, removed, modified)
     }
 
+    internal suspend fun nextSurvivingMediaPath(
+        sourceType: String,
+        sourceKey: String,
+        oldVersion: Long,
+        newVersion: Long,
+        supportVideo: Boolean,
+        sortRule: Int,
+        path: String,
+        shuffleSeed: Long?,
+    ): String? = itemDao.nextSurvivingMediaPath(
+        sourceType, sourceKey, oldVersion, newVersion, if (supportVideo) 2 else 1,
+        path = path,
+        byDate = sortRule == SORT_DATE_ASC || sortRule == SORT_DATE_DESC,
+        descending = shuffleSeed == null && (sortRule == SORT_NAME_DESC || sortRule == SORT_DATE_DESC),
+        multiplier = shuffleSeed?.let(::shuffleMultiplier),
+    )
+
     /**
      * The CURRENT ordinal of the media at [path] under [syncVersion] and the
      * session's ordering, or null when the item no longer exists there (or isn't
@@ -1474,9 +1575,9 @@ class NetworkFileCacheService(
                 target.shuffleKey, target.path, snapshotMaxId,
             )
         } else when (sortRule) {
-            2 -> itemDao.countMediaBeforeNameDescVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.name, target.path)
-            3 -> itemDao.countMediaBeforeDateAscVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.modifiedTime, target.path)
-            4 -> itemDao.countMediaBeforeDateDescVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.modifiedTime, target.path)
+            SORT_NAME_DESC -> itemDao.countMediaBeforeNameDescVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.name, target.path)
+            SORT_DATE_ASC -> itemDao.countMediaBeforeDateAscVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.modifiedTime, target.path)
+            SORT_DATE_DESC -> itemDao.countMediaBeforeDateDescVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.modifiedTime, target.path)
             else -> itemDao.countMediaBeforeNameAscVersion(sourceType, sourceKey, syncVersion, maxMediaKind, target.name, target.path)
         }
     }
@@ -1541,16 +1642,16 @@ class NetworkFileCacheService(
         } else {
             if (supportVideo) {
                 when (sortRule) {
-                    2 -> itemDao.getMediaPagedByNameDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
-                    3 -> itemDao.getMediaPagedByDateAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
-                    4 -> itemDao.getMediaPagedByDateDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_NAME_DESC -> itemDao.getMediaPagedByNameDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_DATE_ASC -> itemDao.getMediaPagedByDateAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_DATE_DESC -> itemDao.getMediaPagedByDateDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
                     else -> itemDao.getMediaPagedByNameAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
                 }
             } else {
                 when (sortRule) {
-                    2 -> itemDao.getImagesPagedByNameDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
-                    3 -> itemDao.getImagesPagedByDateAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
-                    4 -> itemDao.getImagesPagedByDateDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_NAME_DESC -> itemDao.getImagesPagedByNameDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_DATE_ASC -> itemDao.getImagesPagedByDateAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
+                    SORT_DATE_DESC -> itemDao.getImagesPagedByDateDescVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
                     else -> itemDao.getImagesPagedByNameAscVersion(sourceType, sourceKey, pinnedVersion, limit, offset)
                 }
             }
