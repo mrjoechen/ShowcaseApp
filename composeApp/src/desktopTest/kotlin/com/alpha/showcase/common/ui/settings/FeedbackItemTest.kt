@@ -1,5 +1,6 @@
 package com.alpha.showcase.common.ui.settings
 
+import EmailComposeResult
 import EmailDraft
 import FeedbackDeviceInfo
 import PLATFORM_TYPE
@@ -33,24 +34,34 @@ class FeedbackItemTest {
         val info: FeedbackDeviceInfo? = null,
     ) : Platform by getPlatform() {
         val drafts = mutableListOf<EmailDraft>()
+        val externalDrafts = mutableListOf<EmailDraft>()
         var infoRequests = 0
-        private var pendingResult: ((Boolean) -> Unit)? = null
+        private var pendingResult: ((EmailComposeResult) -> Unit)? = null
 
         override fun feedbackDeviceInfo(): FeedbackDeviceInfo? {
             infoRequests++
             return info
         }
 
-        override fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) {
-            check(pendingResult == null)
+        override fun composeEmail(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) {
             drafts += draft
-            if (deferResult) pendingResult = onResult else onResult(true)
+            if (platform == PLATFORM_TYPE.Ios) respond(onResult) else super<Platform>.composeEmail(draft, onResult)
         }
 
-        fun finishOpeningEmail(success: Boolean) {
+        override fun openEmailApp(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) {
+            externalDrafts += draft
+            respond(onResult)
+        }
+
+        private fun respond(onResult: (EmailComposeResult) -> Unit) {
+            check(pendingResult == null)
+            if (deferResult) pendingResult = onResult else onResult(EmailComposeResult.Handled)
+        }
+
+        fun finishEmail(result: EmailComposeResult) {
             val callback = checkNotNull(pendingResult)
             pendingResult = null
-            callback(success)
+            callback(result)
         }
     }
 
@@ -63,6 +74,7 @@ class FeedbackItemTest {
         onNodeWithText("support@joechen.space").assertIsDisplayed()
         onAllNodes(hasClickAction()).assertCountEquals(0)
         assertTrue(tv.drafts.isEmpty())
+        assertTrue(tv.externalDrafts.isEmpty())
         assertEquals(0, tv.infoRequests)
     }
 
@@ -87,6 +99,7 @@ class FeedbackItemTest {
         onNodeWithText("请在邮件应用中确认发送。").assertDoesNotExist()
         assertEquals(1, mobile.infoRequests)
         assertTrue(mobile.drafts.isEmpty())
+        assertTrue(mobile.externalDrafts.isEmpty())
     }
 
     private fun checkMobile(type: PLATFORM_TYPE, info: FeedbackDeviceInfo) = runDesktopComposeUiTest {
@@ -108,6 +121,7 @@ class FeedbackItemTest {
         onNodeWithTag("feedback-send").assertIsEnabled().performClick()
         onNodeWithTag("feedback-message").assertDoesNotExist()
         val draft = mobile.drafts.single()
+        assertEquals(if (type == PLATFORM_TYPE.Android) listOf(draft) else emptyList(), mobile.externalDrafts)
         assertEquals(subject, draft.subject)
         assertEquals(
             "相册 & Photos+?\r\n#42 = 100%\r\n\r\n------------------------\r\n" + footer.replace("\n", "\r\n"),
@@ -144,7 +158,7 @@ class FeedbackItemTest {
         assertTrue(mobile.drafts.isEmpty())
     }
 
-    @Test fun pendingLaunchBlocksDuplicatesAndFailureKeepsEditsForRetry() = runDesktopComposeUiTest {
+    @Test fun nativeComposerBlocksDuplicatesAndKeepsEditsOnCancelOrFailure() = runDesktopComposeUiTest {
         val mobile = TestPlatform(PLATFORM_TYPE.Ios, deferResult = true)
         openEditor(mobile)
         val subject = "自定义主题 &body=test + ?"
@@ -158,16 +172,88 @@ class FeedbackItemTest {
         assertEquals(subject, draft.subject)
         assertEquals(subject, draft.mailtoUri.substringAfter("?subject=").substringBefore("&body=").decodeURLQueryComponent())
         assertTrue(draft.body.startsWith("Line 1\r\n第二行 + #\r\n\r\n------------------------\r\n"))
-        runOnIdle { mobile.finishOpeningEmail(false) }
-        onNodeWithText("support@joechen.space").assertIsDisplayed()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.Cancelled) }
+        onNodeWithText(getString(Res.string.feedback_close)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.feedback_error_generic)).assertDoesNotExist()
+        onNodeWithTag("feedback-subject").assertIsEnabled().assertTextContains(subject)
+        onNodeWithTag("feedback-message").assertIsEnabled().assertIsFocused().assertTextContains(message)
+        send.assertIsEnabled().performClick()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.Failed) }
+        onNodeWithText(getString(Res.string.feedback_error_generic)).assertIsDisplayed()
         onNodeWithText(getString(Res.string.feedback_close)).performClick()
-        onNodeWithText("support@joechen.space").assertDoesNotExist()
         onNodeWithTag("feedback-subject").assertTextContains(subject)
         onNodeWithTag("feedback-message").assertTextContains(message)
         send.assertIsEnabled().performClick()
-        runOnIdle { mobile.finishOpeningEmail(true) }
+        runOnIdle { mobile.finishEmail(EmailComposeResult.Handled) }
         onNodeWithTag("feedback-message").assertDoesNotExist()
-        assertEquals(listOf(draft, draft), mobile.drafts)
+        assertEquals(listOf(draft, draft, draft), mobile.drafts)
+        assertTrue(mobile.externalDrafts.isEmpty())
+    }
+
+    @Test fun unconfiguredMailRequiresExplicitChoiceBeforeOpeningExternalApp() = runDesktopComposeUiTest {
+        val mobile = TestPlatform(
+            PLATFORM_TYPE.Ios,
+            deferResult = true,
+            info = FeedbackDeviceInfo("iPadOS", "18.5", "iPad (iPad14,6)"),
+        )
+        openEditor(mobile)
+        val subject = "Custom subject"
+        val message = "Keep these details"
+        onNodeWithTag("feedback-subject").performTextReplacement(subject)
+        onNodeWithTag("feedback-message").performTextReplacement(message)
+        val send = onNodeWithTag("feedback-send")
+        val openApp = onNodeWithText(getString(Res.string.feedback_open_email_app))
+        val close = onNodeWithText(getString(Res.string.feedback_close))
+        openApp.assertDoesNotExist()
+        send.performClick()
+        val draft = mobile.drafts.single()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.InAppUnavailable) }
+        onNodeWithText(getString(Res.string.feedback_in_app_unavailable)).assertIsDisplayed()
+        onNodeWithText("support@joechen.space").assertIsDisplayed()
+        openApp.assertIsDisplayed()
+        close.performClick()
+        openApp.assertDoesNotExist()
+        assertTrue(mobile.externalDrafts.isEmpty())
+        onNodeWithTag("feedback-message").assertTextContains(message)
+
+        send.performClick()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.InAppUnavailable) }
+        openApp.performClick()
+        assertEquals(listOf(draft), mobile.externalDrafts)
+        send.assertIsNotEnabled()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.ExternalAppUnavailable) }
+        onNodeWithText(getString(Res.string.feedback_email_unavailable)).assertIsDisplayed()
+        onNodeWithText("support@joechen.space").assertIsDisplayed()
+        openApp.assertDoesNotExist()
+        close.performClick()
+        onNodeWithTag("feedback-subject").assertTextContains(subject)
+        onNodeWithTag("feedback-message").assertTextContains(message)
+
+        send.performClick()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.InAppUnavailable) }
+        openApp.performClick()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.Handled) }
+        onNodeWithTag("feedback-message").assertDoesNotExist()
+        assertEquals(listOf(draft, draft), mobile.externalDrafts)
+    }
+
+    @Test fun androidRetriesExternalEmailDirectlyWhenNoAppIsAvailable() = runDesktopComposeUiTest {
+        val mobile = TestPlatform(PLATFORM_TYPE.Android, deferResult = true)
+        openEditor(mobile)
+        onNodeWithTag("feedback-message").performTextReplacement("Android feedback")
+        val send = onNodeWithTag("feedback-send")
+        send.performClick()
+        val draft = mobile.externalDrafts.single()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.ExternalAppUnavailable) }
+        onNodeWithText(getString(Res.string.feedback_email_unavailable)).assertIsDisplayed()
+        onNodeWithText(getString(Res.string.feedback_open_email_app)).assertDoesNotExist()
+        onNodeWithText("support@joechen.space").assertIsDisplayed()
+        onNodeWithText(getString(Res.string.feedback_close)).performClick()
+        onNodeWithTag("feedback-message").assertTextContains("Android feedback")
+        send.assertIsEnabled().performClick()
+        runOnIdle { mobile.finishEmail(EmailComposeResult.Handled) }
+        onNodeWithTag("feedback-message").assertDoesNotExist()
+        assertEquals(listOf(draft, draft), mobile.externalDrafts)
     }
 
     @Test fun desktopAndWebKeepTheForm() = runDesktopComposeUiTest {

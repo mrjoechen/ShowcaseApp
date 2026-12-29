@@ -19,5 +19,5 @@ KOTLIN_FRAMEWORK_BUILD_TYPE[config=TestFlight] = Release
 // Compose and the shared Kotlin modules support Apple Silicon simulators only.
 EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64
 
-// ComposeApp is static; its embedded OpenCV C++ objects use these system libraries.
-OTHER_LDFLAGS = $(inherited) -lc++ -lz -framework Accelerate -framework AVFoundation -framework CoreImage -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+// ComposeApp is static. Link the system frameworks used by OpenCV and the iOS mail composer.
+OTHER_LDFLAGS = $(inherited) -lc++ -lz -framework Accelerate -framework AVFoundation -framework CoreImage -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework MessageUI

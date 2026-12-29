@@ -15,6 +15,8 @@
     <string name="feedback_app_details">앱: %1$s</string>
     <string name="feedback_device_details">플랫폼: %1$s\n운영체제 버전: %2$s\n기기 모델: %3$s</string>
     <string name="feedback_email_unavailable">메일 앱을 열 수 없습니다</string>
+    <string name="feedback_in_app_unavailable">앱 내에서 메일을 보낼 수 없습니다</string>
+    <string name="feedback_open_email_app">메일 앱 열기</string>
 
     <string name="feedback_reply_email">답변을 받을 이메일 주소(선택)</string>
     <string name="feedback_success">의견을 보내 주셔서 감사합니다!</string>

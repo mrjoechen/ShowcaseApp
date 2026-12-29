@@ -15,6 +15,8 @@
     <string name="feedback_app_details">App: %1$s</string>
     <string name="feedback_device_details">Platform: %1$s\nOS version: %2$s\nDevice model: %3$s</string>
     <string name="feedback_email_unavailable">Couldn’t open an email app</string>
+    <string name="feedback_in_app_unavailable">Can’t send email in this app</string>
+    <string name="feedback_open_email_app">Open email app</string>
 
     <string name="feedback_reply_email">Email for replies (optional)</string>
     <string name="feedback_success">Thank you for your feedback!</string>

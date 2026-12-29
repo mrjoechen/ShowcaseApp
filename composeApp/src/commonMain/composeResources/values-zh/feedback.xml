@@ -15,6 +15,8 @@
     <string name="feedback_app_details">应用：%1$s</string>
     <string name="feedback_device_details">平台：%1$s\n系统版本：%2$s\n设备型号：%3$s</string>
     <string name="feedback_email_unavailable">无法打开邮件应用</string>
+    <string name="feedback_in_app_unavailable">无法在应用内发送邮件</string>
+    <string name="feedback_open_email_app">打开邮件应用</string>
 
     <string name="feedback_reply_email">接收回复的邮箱（选填）</string>
     <string name="feedback_success">感谢您的反馈！</string>

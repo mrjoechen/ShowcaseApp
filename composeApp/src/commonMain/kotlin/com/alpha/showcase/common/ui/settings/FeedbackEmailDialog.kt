@@ -1,6 +1,7 @@
 package com.alpha.showcase.common.ui.settings
 
-import EmailDraft
+import EmailComposeResult
+import Platform
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -35,21 +36,27 @@ import showcaseapp.composeapp.generated.resources.*
 @Composable
 internal fun FeedbackEmailDialog(
     template: FeedbackEmailTemplate,
-    openEmail: (EmailDraft, (Boolean) -> Unit) -> Unit,
+    platform: Platform,
     onDismiss: () -> Unit,
 ) {
     var subject by rememberSaveable(template.subject) { mutableStateOf(template.subject) }
     var message by rememberSaveable { mutableStateOf("") }
     var opening by remember { mutableStateOf(false) }
-    var unavailable by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<EmailComposeResult?>(null) }
     val messageFocus = remember { FocusRequester() }
 
-    fun send() {
+    fun send(external: Boolean = false) {
         if (opening || message.isBlank()) return
         opening = true
-        openEmail(template.draft(message, subject)) { opened ->
+        problem = null
+        val compose = if (external) platform::openEmailApp else platform::composeEmail
+        compose(template.draft(message, subject)) { result ->
             opening = false
-            if (opened) onDismiss() else unavailable = true
+            when (result) {
+                EmailComposeResult.Handled -> onDismiss()
+                EmailComposeResult.Cancelled -> Unit
+                else -> problem = result
+            }
         }
     }
 
@@ -107,7 +114,7 @@ internal fun FeedbackEmailDialog(
                             Text(stringResource(Res.string.feedback_cancel))
                         }
                         Button(
-                            onClick = ::send,
+                            onClick = { send() },
                             enabled = message.isNotBlank() && !opening,
                             modifier = Modifier.widthIn(min = 88.dp).testTag("feedback-send"),
                         ) {
@@ -117,16 +124,30 @@ internal fun FeedbackEmailDialog(
                 }
             }
         }
-        LaunchedEffect(Unit) { messageFocus.requestFocus() }
+        LaunchedEffect(opening, problem) {
+            if (!opening && problem == null) messageFocus.requestFocus()
+        }
     }
 
-    if (unavailable) {
+    problem?.let { result ->
+        val title = when (result) {
+            EmailComposeResult.InAppUnavailable -> Res.string.feedback_in_app_unavailable
+            EmailComposeResult.Failed -> Res.string.feedback_error_generic
+            else -> Res.string.feedback_email_unavailable
+        }
         AlertDialog(
-            onDismissRequest = { unavailable = false },
-            title = { Text(stringResource(Res.string.feedback_email_unavailable)) },
+            onDismissRequest = { problem = null },
+            title = { Text(stringResource(title)) },
             text = { SelectionContainer { Text(supportEmail) } },
             confirmButton = {
-                TextButton(onClick = { unavailable = false }) {
+                if (result == EmailComposeResult.InAppUnavailable) {
+                    TextButton(onClick = { send(external = true) }) {
+                        Text(stringResource(Res.string.feedback_open_email_app))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { problem = null }) {
                     Text(stringResource(Res.string.feedback_close))
                 }
             },

@@ -17,6 +17,9 @@ data class EmailDraft(val recipient: String, val subject: String, val body: Stri
         get() = "mailto:$recipient?subject=${subject.encodeURLParameter()}&body=${body.encodeURLParameter()}"
 }
 
+/** Handled means the draft was queued, saved, or handed off to an email app. */
+enum class EmailComposeResult { Handled, Cancelled, Failed, InAppUnavailable, ExternalAppUnavailable }
+
 interface Platform {
     val platform: PLATFORM_TYPE
     val name: String
@@ -51,8 +54,9 @@ interface Platform {
     val configSyncStore: CloudKeyValueStore? get() = null
     fun openUrl(url: String)
     fun feedbackDeviceInfo(): FeedbackDeviceInfo? = null
-    /** Reports whether a mail app opened the draft. The user still confirms sending there. */
-    fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) = onResult(false)
+    fun composeEmail(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) = openEmailApp(draft, onResult)
+    fun openEmailApp(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) =
+        onResult(EmailComposeResult.ExternalAppUnavailable)
     fun getConfigDirectory(): String
     /** Optional starting location for the local-source folder picker. */
     fun directoryPickerInitialDirectory(): DirectoryPickerLocation? = null

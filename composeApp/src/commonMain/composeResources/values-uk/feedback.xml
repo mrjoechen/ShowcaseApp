@@ -15,6 +15,8 @@
     <string name="feedback_app_details">Застосунок: %1$s</string>
     <string name="feedback_device_details">Платформа: %1$s\nВерсія ОС: %2$s\nМодель пристрою: %3$s</string>
     <string name="feedback_email_unavailable">Не вдалося відкрити поштовий застосунок</string>
+    <string name="feedback_in_app_unavailable">Неможливо надіслати лист із застосунку</string>
+    <string name="feedback_open_email_app">Відкрити пошту</string>
 
     <string name="feedback_reply_email">Пошта для відповіді (необов’язково)</string>
     <string name="feedback_success">Дякуємо за відгук!</string>

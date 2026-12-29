@@ -98,7 +98,7 @@ internal fun FeedbackItem(platform: Platform = getPlatform(), onShowForm: () -> 
         template?.let {
             FeedbackEmailDialog(
                 template = it,
-                openEmail = platform::composeEmail,
+                platform = platform,
                 onDismiss = { showEditor = false },
             )
         }

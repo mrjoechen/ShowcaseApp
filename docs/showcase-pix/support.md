@@ -12,7 +12,9 @@ Email **[support@joechen.space](mailto:support@joechen.space)**. To help us look
 
 On iPhone or iPad, tap **Settings > About > Feedback** and write your feedback in **Message**. The subject includes the app name, platform, and version. In English it starts with `[Feedback]`. You can edit the subject and review the device details below your message.
 
-Tap **Send** to open a draft in your email app with the recipient, subject, and message filled in. You can edit or remove the details below the divider before sending the email.
+Tap **Send** to open the system email composer inside Showcase Pix. The recipient, subject, and message are filled in. You can edit or remove the details below the divider before tapping **Send** in the composer. If you cancel or sending fails, the feedback form keeps the subject and message you entered there.
+
+If your device can’t send email within the app, Showcase Pix shows our email address. You can copy it or tap **Open email app** to continue in your preferred email app.
 
 On Apple TV, the same row shows the address so you can email us from another device. Email works even when **Share Usage & Crash Data** is off.
 

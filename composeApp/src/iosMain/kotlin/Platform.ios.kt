@@ -1,4 +1,5 @@
 import com.alpha.showcase.common.networkfile.model.LocalFile
+import com.alpha.showcase.common.ui.settings.composeFeedbackEmail
 import io.github.mrjoechen.Once
 import io.github.mrjoechen.initialise
 import io.github.vinceglb.filekit.PlatformFile
@@ -18,9 +19,14 @@ object IOSPlatform : ApplePlatform() {
 
     override val platform: PLATFORM_TYPE = PLATFORM_TYPE.Ios
 
-    override fun composeEmail(draft: EmailDraft, onResult: (Boolean) -> Unit) {
-        val url = NSURL.URLWithString(draft.mailtoUri) ?: return onResult(false)
-        UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>(), completionHandler = onResult)
+    override fun composeEmail(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) =
+        composeFeedbackEmail(draft, onResult)
+
+    override fun openEmailApp(draft: EmailDraft, onResult: (EmailComposeResult) -> Unit) {
+        val url = NSURL.URLWithString(draft.mailtoUri) ?: return onResult(EmailComposeResult.ExternalAppUnavailable)
+        UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>()) { opened ->
+            onResult(if (opened) EmailComposeResult.Handled else EmailComposeResult.ExternalAppUnavailable)
+        }
     }
 
     override fun init() {
