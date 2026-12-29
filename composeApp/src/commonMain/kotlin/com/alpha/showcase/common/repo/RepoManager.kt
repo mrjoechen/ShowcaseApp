@@ -24,6 +24,7 @@ import com.alpha.showcase.common.networkfile.storage.remote.Smb
 import com.alpha.showcase.common.networkfile.storage.remote.TMDBSource
 import com.alpha.showcase.common.networkfile.storage.remote.UnSplashSource
 import com.alpha.showcase.common.networkfile.storage.remote.WebDav
+import com.alpha.showcase.common.ui.play.ImmichPlaybackSession
 
 /**
  * Info needed for paged loading from cache. [syncCompletion] resolves when the
@@ -59,6 +60,7 @@ class RepoManager(
     private val unSplashSourceRepo: UnsplashRepo = UnsplashRepo(),
     private val pexelsSourceRepo: PexelsSourceRepo = PexelsSourceRepo(),
     private val smbSourceRepoProvider: () -> SmbSourceRepo? = ::createSmbSourceRepo,
+    private val localSourceRepo: LocalSourceRepo = LocalSourceRepo(),
     private val defaultCacheServiceProvider: () -> NetworkFileCacheService = {
         NetworkFileCacheService.shared
     },
@@ -67,10 +69,6 @@ class RepoManager(
     private val injectedCacheService = cacheService
     private val cacheService by lazy {
         injectedCacheService ?: defaultCacheServiceProvider()
-    }
-
-    private val localSourceRepo by lazy {
-        LocalSourceRepo()
     }
 
     private val githubFileRepo by lazy {
@@ -115,6 +113,20 @@ class RepoManager(
 
     override suspend fun getItem(remoteApi: RemoteApi): Result<Any> {
         TODO("Not yet implemented")
+    }
+
+    internal suspend fun getPlaybackItems(
+        remoteApi: RemoteApi,
+        recursive: Boolean,
+        refreshing: Boolean,
+        immichSession: ImmichPlaybackSession?,
+        filter: (Any) -> Boolean,
+    ): Result<List<Any>> = when {
+        refreshing && remoteApi is Local ->
+            localSourceRepo.listItems(remoteApi, recursive, filter, refreshing = true).asAnyList()
+        remoteApi is ImmichSource && immichSession != null ->
+            immichSourceRepo.listItems(remoteApi, filter, immichSession).asAnyList()
+        else -> getItems(remoteApi, recursive, filter)
     }
 
     @Suppress("UNCHECKED_CAST")

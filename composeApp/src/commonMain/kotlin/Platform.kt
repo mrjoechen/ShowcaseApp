@@ -62,6 +62,8 @@ interface Platform {
     fun init()
     fun destroy()
     fun listFiles(path: String): List<LocalFile>
+    /** An incomplete directory listing must throw before it can replace a playing folder. */
+    fun listFilesForRefresh(path: String): List<LocalFile> = listFiles(path)
     /** Filesystem platforms can resolve aliases to prevent recursive directory cycles. */
     fun directoryTraversalKey(path: String): String = path
     fun getDevice(): Device

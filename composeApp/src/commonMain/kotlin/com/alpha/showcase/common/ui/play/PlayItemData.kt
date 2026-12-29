@@ -7,6 +7,8 @@ import com.alpha.showcase.common.utils.SUPPORT_MIME_FILTER_IMAGE
 import com.alpha.showcase.common.utils.SUPPORT_MIME_FILTER_VIDEO
 import com.alpha.showcase.common.utils.VIDEO_EXT_SUPPORT
 import com.alpha.showcase.common.utils.getExtension
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -28,7 +30,40 @@ data class UrlWithAuth(
 @Serializable
 data class PlaybackFileOrigin(val sourceName: String, val sourceProtocol: String, val fileName: String)
 
-data class DataWithType(val data: Any, val type: String, val extra: Map<String, String>? = null)
+/** Shared only by one playback session. Rotating credentials never change a media item's hash. */
+class ImmichPlaybackSession internal constructor() {
+    internal class Login(val cacheIdentity: String, val userId: String?, val bearer: String, val revision: Int)
+    internal val login = MutableStateFlow<Login?>(null)
+    internal val albumRevision = MutableStateFlow(0)
+
+    internal fun updateLogin(username: String, userId: String?, token: String) {
+        val id = userId?.takeIf { it.isNotBlank() }
+        check(token.isNotBlank() && (id != null || username.isNotBlank())) { "Missing Immich credentials" }
+        login.update { old ->
+            // The configured username is fixed for this session. Some login responses omit
+            // the server ID. Pin it when available without invalidating existing cache keys.
+            check(old?.userId == null || id == null || old.userId == id) { "Immich account changed" }
+            val bearer = "Bearer $token"
+            if (old?.bearer == bearer && (id == null || id == old.userId)) return@update old
+            val identity = old?.cacheIdentity ?: if (id != null) "id:$id" else "user:$username"
+            val revision = if (old?.bearer == bearer) old.revision else (old?.revision ?: 0) + 1
+            Login(identity, id ?: old?.userId, bearer, revision)
+        }
+    }
+}
+
+internal sealed class ImmichImageFailure(status: Int, val revision: Int) : Exception("HTTP $status") {
+    class Unauthorized(revision: Int) : ImmichImageFailure(401, revision)
+    class MissingPreview(revision: Int) : ImmichImageFailure(404, revision)
+}
+
+data class DataWithType(
+    val data: Any,
+    val type: String,
+    val extra: Map<String, String>? = null,
+    internal val immichSession: ImmichPlaybackSession? = null,
+    internal val contentVersion: String? = null,
+)
 
 fun DataWithType.isImage() =
     type.lowercase() in IMAGE_EXT_SUPPORT || type.lowercase() in SUPPORT_MIME_FILTER_IMAGE

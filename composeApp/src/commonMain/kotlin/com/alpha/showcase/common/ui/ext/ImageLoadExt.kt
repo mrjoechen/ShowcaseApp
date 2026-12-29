@@ -1,5 +1,6 @@
 package com.alpha.showcase.common.ui.ext
 
+import coil3.Extras
 import coil3.PlatformContext
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
@@ -7,10 +8,14 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.alpha.showcase.common.ui.play.DataWithType
+import com.alpha.showcase.common.ui.play.ImmichPlaybackSession
 import com.alpha.showcase.common.ui.play.ResolvedImageModel
 import com.alpha.showcase.common.ui.play.UrlWithAuth
 import com.alpha.showcase.common.ui.play.withMediaMetadata
 import okio.ByteString.Companion.encodeUtf8
+
+internal val immichPlaybackSession = Extras.Key<ImmichPlaybackSession?>(null)
+internal val immichPreview = Extras.Key(false)
 
 private fun ImageRequest.Builder.resolvedImage(model: ResolvedImageModel) {
     data(model)
@@ -28,15 +33,26 @@ fun buildImageRequest(context: PlatformContext, data: Any) = ImageRequest.Builde
                     is ResolvedImageModel -> resolvedImage(value)
                     else -> data(value)
                 }
-                if (value is String && value.startsWith("http")){
-                    val key = authenticatedImageKey(value, data.extra.orEmpty())
-                    data.extra?.let {
-                        NetworkHeaders.Builder()
-                    }?.let { headerBuilder ->
-                        data.extra.forEach{ entry ->
-                            headerBuilder.add(entry.key, entry.value)
+                if (value is String && value.startsWith("http")) {
+                    val session = data.immichSession
+                    val login = session?.login?.value
+                    if (session != null) extras[immichPlaybackSession] = session
+                    val identity = if (login != null) {
+                        // The token can rotate after this request is remembered or queued.
+                        httpHeaders(NetworkHeaders.Builder().add("Authorization", login.bearer).build())
+                        mapOf("immich-account" to login.cacheIdentity)
+                    } else {
+                        data.extra?.let { headers ->
+                            val builder = NetworkHeaders.Builder()
+                            headers.forEach { (name, value) -> builder.add(name, value) }
+                            httpHeaders(builder.build())
                         }
-                        httpHeaders(headerBuilder.build())
+                        data.extra.orEmpty()
+                    }
+                    val version = data.contentVersion
+                    val key = if (version == null) authenticatedImageKey(value, identity) else {
+                        extras[immichPreview] = true
+                        authenticatedImageKey(value, identity + ("immich-version" to version))
                     }
                     memoryCacheKey(key).diskCacheKey(key)
                 }

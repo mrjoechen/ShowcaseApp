@@ -6,6 +6,7 @@ import com.alpha.showcase.common.mtphoto.MTPhotoFile
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Ftp
 import com.alpha.showcase.common.networkfile.storage.remote.GitHubSource
+import com.alpha.showcase.common.networkfile.storage.remote.ImmichSource
 import com.alpha.showcase.common.networkfile.storage.remote.Local
 import com.alpha.showcase.common.networkfile.storage.remote.RcloneRemoteApi
 import com.alpha.showcase.common.networkfile.storage.remote.RemoteApi
@@ -197,17 +198,27 @@ open class PlayViewModel(repo: RepoManager? = null) {
         SourceListRepo()
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     suspend fun getImageFileInfo(
         api: RemoteApi,
         recursive: Boolean = false,
         supportVideo: Boolean = false,
         sortRule: Int = -1,
         shuffleSeed: Long = Random.nextLong(),
+    ): UiState<List<Any>> = loadImageFileInfo(api, recursive, supportVideo, sortRule, shuffleSeed)
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun loadImageFileInfo(
+        api: RemoteApi,
+        recursive: Boolean,
+        supportVideo: Boolean,
+        sortRule: Int,
+        shuffleSeed: Long,
+        refreshing: Boolean = false,
+        immichSession: ImmichPlaybackSession? = null,
     ): UiState<List<Any>> = playbackUiStateBoundary {
 
         var imageFiles = withContext(Dispatchers.Default) {
-            sourceRepo.getItems(api, recursive) {
+            sourceRepo.getPlaybackItems(api, recursive, refreshing, immichSession) {
                 it.isImage() || (supportVideo && it.isVideo())
             }
         }
@@ -399,7 +410,11 @@ open class PlayViewModel(repo: RepoManager? = null) {
             }
 
             val seed = Random.nextLong()
-            val fullResult = getImageFileInfo(api, recursive, supportVideo, sortRule, seed)
+            val session = if (api is ImmichSource) ImmichPlaybackSession() else null
+            suspend fun readSource(refreshing: Boolean) =
+                loadImageFileInfo(api, recursive, supportVideo, sortRule, seed, refreshing, session)
+
+            val fullResult = readSource(refreshing = forceRefresh)
             return@withContext when (fullResult) {
                 is UiState.Content -> {
                     if (fullResult.data.isEmpty()) {
@@ -411,7 +426,7 @@ open class PlayViewModel(repo: RepoManager? = null) {
                             // in memory, retaining existing objects for unchanged entries.
                             val old = items.loadedPages()[0].orEmpty()
                             val prepared = withContext(Dispatchers.Default) {
-                                val result = getImageFileInfo(api, recursive, supportVideo, sortRule, seed)
+                                val result = readSource(refreshing = true)
                                 val fresh = (result as? UiState.Content)?.data
                                 if (fresh == null || fresh == old) null else {
                                     val existing = old.associateBy(::stableMediaKey)

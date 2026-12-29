@@ -3,6 +3,7 @@ import io.github.mrjoechen.Once
 import io.github.mrjoechen.initialise
 import io.github.vinceglb.filekit.PlatformFile
 import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
+import io.github.vinceglb.filekit.exists
 import io.github.vinceglb.filekit.extension
 import io.github.vinceglb.filekit.isDirectory
 import io.github.vinceglb.filekit.lastModified
@@ -26,8 +27,14 @@ object IOSPlatform : ApplePlatform() {
         Once.initialise()
     }
 
-    override fun listFiles(path: String): List<LocalFile> {
+    override fun listFiles(path: String): List<LocalFile> =
+        runCatching { listFiles(path, requireComplete = false) }.getOrDefault(emptyList())
+
+    override fun listFilesForRefresh(path: String): List<LocalFile> = listFiles(path, requireComplete = true)
+
+    private fun listFiles(path: String, requireComplete: Boolean): List<LocalFile> {
         if (path.isBlank()) {
+            check(!requireComplete) { "Missing local directory path" }
             return emptyList()
         }
 
@@ -37,20 +44,22 @@ object IOSPlatform : ApplePlatform() {
             path
         }
 
-        return runCatching {
-            PlatformFile(resolvedPath).list().map { file ->
-                val isDirectory = runCatching { file.isDirectory() }.getOrDefault(false)
-                LocalFile(
-                    path = file.path,
-                    fileName = file.name,
-                    isDirectory = isDirectory,
-                    size = if (isDirectory) 0L else runCatching { file.size() }.getOrDefault(0L),
-                    mimeType = file.extension,
-                    modTime = runCatching { file.lastModified().toString() }.getOrDefault(""),
-                )
+        return PlatformFile(resolvedPath).list().map { file ->
+            val isDirectory = if (requireComplete) {
+                // FileKit also reports false from isDirectory() when a child is unavailable.
+                check(file.exists()) { "Local directory entry unavailable" }
+                file.isDirectory()
+            } else {
+                runCatching { file.isDirectory() }.getOrDefault(false)
             }
-        }.getOrElse {
-            emptyList()
+            LocalFile(
+                path = file.path,
+                fileName = file.name,
+                isDirectory = isDirectory,
+                size = if (isDirectory) 0L else runCatching { file.size() }.getOrDefault(0L),
+                mimeType = file.extension,
+                modTime = runCatching { file.lastModified().toString() }.getOrDefault(""),
+            )
         }
     }
 }

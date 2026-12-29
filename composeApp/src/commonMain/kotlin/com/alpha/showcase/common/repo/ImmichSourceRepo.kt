@@ -7,7 +7,10 @@ import com.alpha.showcase.common.networkfile.storage.remote.IMMICH_AUTH_TYPE_BEA
 import com.alpha.showcase.common.networkfile.storage.remote.ImmichSource
 import com.alpha.showcase.common.networkfile.util.RConfig
 import com.alpha.showcase.common.ui.play.DataWithType
+import com.alpha.showcase.common.ui.play.ImmichPlaybackSession
 import com.alpha.showcase.common.utils.SUPPORT_MIME_FILTER_VIDEO
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.update
 
 class ImmichSourceRepo : SourceRepository<ImmichSource, DataWithType> {
 
@@ -22,68 +25,61 @@ class ImmichSourceRepo : SourceRepository<ImmichSource, DataWithType> {
         remoteApi: ImmichSource,
         recursive: Boolean,
         filter: ((DataWithType) -> Boolean)?
+    ): Result<List<DataWithType>> = listItems(remoteApi, filter, null)
+
+    internal suspend fun listItems(
+        remoteApi: ImmichSource,
+        filter: ((DataWithType) -> Boolean)?,
+        session: ImmichPlaybackSession?,
     ): Result<List<DataWithType>> {
         return try {
-            when(remoteApi.authType){
+            val headers: Map<String, String>?
+            val album = when (remoteApi.authType) {
                 IMMICH_AUTH_TYPE_API_KEY -> {
-                    val apiKey = RConfig.decryptAsync(remoteApi.apiKey!!)
-                    val albums = api.getAlbumsWithApikey(baseUrl = remoteApi.url, apiKey)
-                    if (albums.isNullOrEmpty()) {
-                        Result.failure(Exception("Invalid api key"))
-                    }else albums.find {
-                        it.albumName == remoteApi.album
-                    }?.let { album ->
-                        val result = api.getAlbumWithApikey(
-                            baseUrl = remoteApi.url,
-                            apiKey = apiKey,
-                            id = album.id,
-                        )
-                        result?.assets?.map {
-                            if (it.originalMimeType in SUPPORT_MIME_FILTER_VIDEO){
-                                DataWithType(
-                                    genVideoUrl(remoteApi.url, it.id),
-                                    it.originalMimeType,
-                                    mapOf("x-api-key" to apiKey)
-                                )
-                            }else DataWithType(genImageUrl(remoteApi.url, it.id), it.originalMimeType, mapOf("x-api-key" to apiKey))
-                        }?.filter { filter?.invoke(it) ?: true }?.let {
-                            Result.success(it)
-                        }?: Result.failure(Exception("Empty album!"))
-                    }?: Result.failure(Exception("${remoteApi.album} Not Found!"))
+                    val apiKey = RConfig.decryptAsync(requireNotNull(remoteApi.apiKey))
+                    headers = mapOf("x-api-key" to apiKey)
+                    val albums = api.getAlbumsWithApikey(remoteApi.url, apiKey)
+                    if (albums.isNullOrEmpty()) return Result.failure(Exception("Invalid api key"))
+                    val selected = albums.find { it.albumName == remoteApi.album }
+                        ?: return Result.failure(Exception("${remoteApi.album} Not Found!"))
+                    api.getAlbumWithApikey(remoteApi.url, apiKey, selected.id)
                 }
-
                 IMMICH_AUTH_TYPE_BEARER -> {
-                    val loginResponse = api.login(
-                        baseUrl = remoteApi.url,
-                        LoginRequest(
-                            remoteApi.user!!,
-                            RConfig.decryptAsync(remoteApi.pass!!)
-                        )
-                    )
-                    loginResponse?.accessToken?.let { token ->
-                        val bearer = "Bearer $token"
-                        val albums = api.getAlbumsWithAccessToken(baseUrl = remoteApi.url, bearer)
-                        albums?.find {
-                            it.albumName == remoteApi.album
-                        }?.let { album ->
-                            val result = api.getAlbumWithAccessToken(baseUrl = remoteApi.url, bearer, album.id)
-                            result?.assets?.map {
-                                if (it.originalMimeType in SUPPORT_MIME_FILTER_VIDEO){
-                                    DataWithType(genVideoUrl(remoteApi.url, it.id), it.originalMimeType, mapOf("Authorization" to bearer))
-                                }else DataWithType(genImageUrl(remoteApi.url, it.id), it.originalMimeType, mapOf("Authorization" to bearer))
-                            }?.filter { filter?.invoke(it) ?: true }?.let {
-                                Result.success(it)
-                            }?: Result.failure(Exception("Empty album!"))
-                        }?: Result.failure(Exception("${remoteApi.album} Not Found!"))
-
-                    } ?: Result.failure(Exception("Auth Error ${loginResponse?.message?:""}"))
+                    val user = requireNotNull(remoteApi.user)
+                    val login = api.login(remoteApi.url, LoginRequest(
+                        user, RConfig.decryptAsync(requireNotNull(remoteApi.pass))
+                    ))
+                    val token = login?.accessToken?.takeIf { it.isNotBlank() }
+                        ?: return Result.failure(Exception("Auth Error ${login?.message.orEmpty()}"))
+                    // Login can invalidate the previous token even if listing the album fails.
+                    session?.updateLogin(user, login.userId, token)
+                    val bearer = "Bearer $token"
+                    headers = if (session == null) mapOf("Authorization" to bearer) else null
+                    val selected = api.getAlbumsWithAccessToken(remoteApi.url, bearer)
+                        ?.find { it.albumName == remoteApi.album }
+                        ?: return Result.failure(Exception("${remoteApi.album} Not Found!"))
+                    api.getAlbumWithAccessToken(remoteApi.url, bearer, selected.id)
                 }
+                else -> return Result.failure(Exception("Unsupported auth type"))
+            } ?: return Result.failure(Exception("Empty album!"))
 
-                else -> {
-                    Result.failure(Exception("Unsupported auth type"))
-                }
+            val items = album.assets.mapNotNull { asset ->
+                val url = if (asset.originalMimeType in SUPPORT_MIME_FILTER_VIDEO) {
+                    genVideoUrl(remoteApi.url, asset.id)
+                } else genImageUrl(remoteApi.url, asset.id)
+                DataWithType(
+                    data = url,
+                    type = asset.originalMimeType,
+                    extra = headers,
+                    immichSession = session,
+                    contentVersion = asset.checksum.ifBlank { asset.fileModifiedAt },
+                ).takeIf { filter?.invoke(it) != false }
             }
-        }catch (ex: Exception){
+            session?.albumRevision?.update { it + 1 }
+            Result.success(items)
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
             ex.printStackTrace()
             Result.failure(ex)
         }

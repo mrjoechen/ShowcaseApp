@@ -1,11 +1,14 @@
 package com.alpha.showcase.common.repo
 
+import Platform
+import com.alpha.showcase.common.networkfile.model.LocalFile
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Local
 import com.alpha.showcase.common.ui.play.PlayViewModel
 import com.alpha.showcase.common.ui.play.PlaybackSlots
 import com.alpha.showcase.common.ui.settings.SortRule
 import com.alpha.showcase.common.ui.vm.UiState
+import getPlatform
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
@@ -39,6 +42,58 @@ class LocalSourceRepoTest {
     @AfterTest
     fun tearDown() {
         root.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun incompleteDirectoryRefreshPreservesPlaybackUntilACompleteScan() = runTest {
+        val desktop = getPlatform()
+        var unavailable: Path? = root.resolve("child/grandchild")
+        val platform = object : Platform by desktop {
+            // Mobile providers may offer a best-effort listing on first open.
+            override fun listFiles(path: String): List<LocalFile> =
+                if (path == unavailable?.toString()) emptyList() else desktop.listFiles(path)
+
+            override fun listFilesForRefresh(path: String): List<LocalFile> {
+                check(path != unavailable?.toString()) { "Directory unavailable" }
+                return desktop.listFiles(path)
+            }
+        }
+        val manager = RepoManager(localSourceRepo = LocalSourceRepo { platform })
+        val result = PlayViewModel(manager).getPagedImageFileInfo(
+            source, recursive = true, sortRule = SortRule.NameAsc.value, coroutineScope = backgroundScope,
+        )
+        val items = (result as UiState.Content).data
+        fun snapshot() = items.getRange(0, items.size)
+        val initial = listOf("child/child.jpg", "root.jpg").map { root.resolve(it).toString() }
+        assertEquals(initial, snapshot())
+
+        suspend fun refresh() {
+            items.refreshSource()
+            testScheduler.runCurrent()
+        }
+        Files.write(root.resolve("new.jpg"), byteArrayOf(4))
+        unavailable = root.resolve("child")
+        refresh()
+        assertEquals(0, items.generation)
+        assertEquals(initial, snapshot())
+
+        unavailable = root
+        refresh()
+        assertEquals(0, items.generation)
+        assertEquals(initial, snapshot())
+
+        unavailable = null
+        refresh()
+        assertEquals(1, items.generation)
+        val expected = listOf("child/child.jpg", "child/grandchild/deep.jpg", "new.jpg", "root.jpg")
+        assertEquals(expected.map { root.resolve(it).toString() }, snapshot())
+
+        for (path in expected + listOf("child/notes.txt", "child/grandchild", "child", "empty")) {
+            Files.delete(root.resolve(path))
+        }
+        refresh()
+        assertEquals(2, items.generation)
+        assertTrue(items.isEmpty)
     }
 
     @Test
@@ -120,23 +175,58 @@ class LocalSourceRepoTest {
     }
 
     @Test
+    fun desktopRefreshPreservesPhotosWhenALinkedDirectoryBecomesUnavailable() = runTest {
+        val album = Files.createDirectory(root.resolve("album"))
+        val link = album.resolve("photos")
+        val target = root.resolve("child")
+        val offline = root.resolve("offline")
+        try {
+            createDirectoryLink(link, target)
+            val result = PlayViewModel(repository).getPagedImageFileInfo(
+                Local(name = "linked", path = album.toString()), recursive = true, coroutineScope = backgroundScope,
+            )
+            val items = (result as UiState.Content).data
+            val original = items.getRange(0, items.size)
+            assertEquals(2, original.size)
+
+            Files.move(target, offline)
+            items.refreshSource()
+            testScheduler.runCurrent()
+            assertEquals(0, items.generation)
+            assertEquals(original, items.getRange(0, items.size))
+
+            Files.move(offline, target)
+            Files.write(album.resolve("new.jpg"), byteArrayOf(1))
+            items.refreshSource()
+            testScheduler.runCurrent()
+            assertEquals(listOf(album.resolve("new.jpg").toString()) + original, items.getRange(0, items.size))
+        } finally {
+            Files.deleteIfExists(link)
+        }
+    }
+
+    @Test
     fun directoryLinkToAncestorDoesNotLoopOrDuplicateFiles() = runBlocking {
         val link = root.resolve("child/back-to-root")
         try {
-            if (System.getProperty("os.name").startsWith("Windows")) {
-                val process = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), root.toString())
-                    .redirectErrorStream(true).start()
-                assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Creating a test junction timed out")
-                assertEquals(0, process.exitValue(), process.inputStream.bufferedReader().readText())
-            } else {
-                Files.createSymbolicLink(link, root)
-            }
+            createDirectoryLink(link, root)
             val files = withTimeout(5_000) { loadImages(recursive = true) }
             assertEquals(setOf("root.jpg", "child/child.jpg", "child/grandchild/deep.jpg"), relativePaths(files))
             assertEquals(3, files.size)
         } finally {
             // Remove the link itself before recursive fixture cleanup, especially for Windows junctions.
             Files.deleteIfExists(link)
+        }
+    }
+
+    private fun createDirectoryLink(link: Path, target: Path) {
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            val process = ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), target.toString())
+                .redirectErrorStream(true).start()
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Creating a test junction timed out")
+            assertEquals(0, process.exitValue(), process.inputStream.bufferedReader().readText())
+        } else {
+            Files.createSymbolicLink(link, target)
         }
     }
 

@@ -1,5 +1,6 @@
 package com.alpha.showcase.common.repo
 
+import Platform
 import com.alpha.showcase.common.networkfile.model.NetworkFile
 import com.alpha.showcase.common.networkfile.storage.remote.Local
 import com.alpha.showcase.common.utils.ToastUtil
@@ -10,7 +11,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 
-class LocalSourceRepo: SourceRepository<Local, NetworkFile> {
+class LocalSourceRepo(
+    private val platformProvider: () -> Platform = ::getPlatform,
+) : SourceRepository<Local, NetworkFile> {
     override suspend fun getItem(remoteApi: Local): Result<NetworkFile> {
         TODO("Not yet implemented")
     }
@@ -19,10 +22,17 @@ class LocalSourceRepo: SourceRepository<Local, NetworkFile> {
         remoteApi: Local,
         recursive: Boolean,
         filter: ((NetworkFile) -> Boolean)?
+    ): Result<List<NetworkFile>> = listItems(remoteApi, recursive, filter, refreshing = false)
+
+    internal suspend fun listItems(
+        remoteApi: Local,
+        recursive: Boolean,
+        filter: ((NetworkFile) -> Boolean)?,
+        refreshing: Boolean,
     ): Result<List<NetworkFile>> {
-        return withContext(Dispatchers.Default){
+        return withContext(Dispatchers.Default) {
             try {
-                val platform = getPlatform()
+                val platform = platformProvider()
                 val pendingDirectories = ArrayDeque<String>()
                 val visitedDirectories = mutableSetOf<String>()
                 val files = mutableListOf<NetworkFile>()
@@ -34,7 +44,10 @@ class LocalSourceRepo: SourceRepository<Local, NetworkFile> {
                     if (recursive && !visitedDirectories.add(platform.directoryTraversalKey(path))) {
                         continue
                     }
-                    platform.listFiles(path).forEach { localFile ->
+                    // A partial first listing can start playback. Applying it to an existing
+                    // playlist would incorrectly delete everything under an unreadable folder.
+                    val children = if (refreshing) platform.listFilesForRefresh(path) else platform.listFiles(path)
+                    children.forEach { localFile ->
                         ensureActive()
                         // Discover directories before filtering: playback filters only accept media.
                         if (recursive && localFile.isDirectory) {
@@ -56,7 +69,7 @@ class LocalSourceRepo: SourceRepository<Local, NetworkFile> {
                 Result.success(files)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                ToastUtil.error("Folder not found: ${remoteApi.path}")
+                if (!refreshing) ToastUtil.error("Folder not found: ${remoteApi.path}")
                 Result.failure(t)
             }
         }

@@ -257,19 +257,26 @@ object AndroidPlatform : Platform {
         return File(normalizeLegacyLocalPath(normalizedPath)).canonicalPath
     }
 
-    override fun listFiles(path: String): List<LocalFile> {
+    override fun listFiles(path: String): List<LocalFile> = listFiles(path, requireComplete = false)
+
+    override fun listFilesForRefresh(path: String): List<LocalFile> = listFiles(path, requireComplete = true)
+
+    private fun listFiles(path: String, requireComplete: Boolean): List<LocalFile> {
         val normalizedPath = path.trim()
         if (normalizedPath.isEmpty()) {
+            check(!requireComplete) { "Missing local directory path" }
             return emptyList()
         }
 
         return if (normalizedPath.startsWith("content://", ignoreCase = true)) {
-            listDocumentDirectory(normalizedPath)
+            listDocumentDirectory(normalizedPath, requireComplete)
         } else {
-            ensureLegacyStoragePermissionIfNeeded()
+            // A background scan must not open a permission prompt during playback.
+            if (!requireComplete) ensureLegacyStoragePermissionIfNeeded()
             val localPath = normalizeLegacyLocalPath(normalizedPath)
             FileSystem.SYSTEM.list(localPath.toPath()).map {
                 val file = it.toFile()
+                if (requireComplete) check(file.exists()) { "Local directory entry unavailable" }
                 LocalFile(
                     file.toString(),
                     file.name,
@@ -282,12 +289,14 @@ object AndroidPlatform : Platform {
         }
     }
 
-    private fun listDocumentDirectory(uriString: String): List<LocalFile> {
+    private fun listDocumentDirectory(uriString: String, requireComplete: Boolean): List<LocalFile> {
         val documentUri = uriString.toUri()
         val treeUri = documentUri.toTreeUriIfNeeded()
 
-        persistUriPermissionIfPossible(documentUri)
-        persistUriPermissionIfPossible(treeUri)
+        if (!requireComplete) {
+            persistUriPermissionIfPossible(documentUri)
+            persistUriPermissionIfPossible(treeUri)
+        }
 
         val documentId = runCatching {
             // Child document URIs retain the tree ID, but must list the child, not the tree root.
@@ -295,7 +304,10 @@ object AndroidPlatform : Platform {
         }.getOrElse {
             runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
         }
-            ?: return emptyList()
+        if (documentId == null) {
+            check(!requireComplete) { "Missing document directory ID" }
+            return emptyList()
+        }
 
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
         val projection = arrayOf(
@@ -306,41 +318,62 @@ object AndroidPlatform : Platform {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
 
-        return runCatching {
-            AndroidApp.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeTypeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                val modTimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        fun query(): List<LocalFile> {
+            val cursor = AndroidApp.contentResolver.query(childrenUri, projection, null, null, null)
+            return readDocumentDirectory(treeUri, cursor, requireComplete)
+        }
+        return if (requireComplete) query() else runCatching { query() }.getOrDefault(emptyList())
+    }
 
-                buildList {
-                    while (cursor.moveToNext()) {
-                        val childId = cursor.getStringOrNull(idIndex) ?: continue
-                        val childUri =
-                            DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                        val mimeType = cursor.getStringOrNull(mimeTypeIndex).orEmpty()
-                        val isDirectory =
-                            mimeType == DocumentsContract.Document.MIME_TYPE_DIR
-                        val childPath = childUri.toString()
-                        val childName = cursor.getStringOrNull(nameIndex)
-                            ?: childPath.substringAfterLast('/')
+    private fun Cursor.checkDirectoryStatus() {
+        val status = extras
+        check(!status.getBoolean(DocumentsContract.EXTRA_LOADING) &&
+            status.getCharSequence(DocumentsContract.EXTRA_ERROR) == null) {
+            "Incomplete document directory"
+        }
+    }
 
-                        add(
-                            LocalFile(
-                                path = childPath,
-                                fileName = childName,
-                                isDirectory = isDirectory,
-                                size = if (isDirectory) 0L else cursor.getLongOrDefault(sizeIndex),
-                                mimeType = mimeType,
-                                modTime = cursor.getLongOrDefault(modTimeIndex).toString(),
-                            )
-                        )
+    internal fun readDocumentDirectory(treeUri: Uri, cursor: Cursor?, requireComplete: Boolean): List<LocalFile> {
+        if (cursor == null) {
+            check(!requireComplete) { "Document directory unavailable" }
+            return emptyList()
+        }
+        return cursor.use {
+            // Providers can report partial results both at query time and while fetching rows.
+            if (requireComplete) cursor.checkDirectoryStatus()
+            val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeTypeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modTimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            if (requireComplete) check(idIndex >= 0 && mimeTypeIndex >= 0) { "Missing document columns" }
+
+            buildList {
+                while (cursor.moveToNext()) {
+                    val childId = cursor.getStringOrNull(idIndex)
+                    val mimeType = cursor.getStringOrNull(mimeTypeIndex).orEmpty()
+                    if (requireComplete) {
+                        check(!childId.isNullOrBlank() && mimeType.isNotBlank()) { "Incomplete document entry" }
                     }
+                    if (childId == null) continue
+                    val childPath = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId).toString()
+                    val isDirectory = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+                    add(
+                        LocalFile(
+                            path = childPath,
+                            fileName = cursor.getStringOrNull(nameIndex) ?: childPath.substringAfterLast('/'),
+                            isDirectory = isDirectory,
+                            size = if (isDirectory) 0L else cursor.getLongOrDefault(sizeIndex),
+                            mimeType = mimeType,
+                            modTime = cursor.getLongOrDefault(modTimeIndex).toString(),
+                        )
+                    )
                 }
-            } ?: emptyList()
-        }.getOrElse {
-            emptyList()
+                if (requireComplete) {
+                    check(size == cursor.count) { "Truncated document directory" }
+                    cursor.checkDirectoryStatus()
+                }
+            }
         }
     }
 

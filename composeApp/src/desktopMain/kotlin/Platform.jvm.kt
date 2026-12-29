@@ -20,6 +20,8 @@ import java.io.FileOutputStream
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
@@ -153,16 +155,25 @@ object JVMPlatform: Platform {
     override fun directoryTraversalKey(path: String): String =
         File(path).toPath().toRealPath().toString()
 
-    override fun listFiles(path: String): List<LocalFile> {
+    override fun listFiles(path: String): List<LocalFile> = listFiles(path, requireComplete = false)
+
+    override fun listFilesForRefresh(path: String): List<LocalFile> = listFiles(path, requireComplete = true)
+
+    private fun listFiles(path: String, requireComplete: Boolean): List<LocalFile> {
         return FileSystem.SYSTEM.list(path.toPath()).map {
             val file = it.toFile()
+            // File.isDirectory silently returns false for inaccessible entries. Follow links as
+            // on first open, but fail the refresh if the target's attributes cannot be read.
+            val attributes = if (requireComplete) {
+                Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            } else null
             LocalFile(
                 file.toString(),
                 file.name,
-                file.isDirectory,
-                file.length(),
+                attributes?.isDirectory ?: file.isDirectory,
+                attributes?.size() ?: file.length(),
                 file.extension,
-                file.lastModified().toString()
+                (attributes?.lastModifiedTime()?.toMillis() ?: file.lastModified()).toString()
             )
         }
     }
