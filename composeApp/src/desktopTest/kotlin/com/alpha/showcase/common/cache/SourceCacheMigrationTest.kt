@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
  * REAL migration coverage: each test opens an actual old-schema database built
  * from the exported schema JSONs (composeApp/schemas), seeds legacy rows with raw
  * SQL, runs the production migration chain ([sourceCacheMigrations] + the 1->2
- * AutoMigration) and validates the schemas and retained data through v7.
+ * AutoMigration) and validates the schemas and retained data through v8.
  * Complements [CachedItemVersionCoexistenceTest], which only exercises a
  * freshly-created database.
  */
@@ -84,6 +84,36 @@ class SourceCacheMigrationTest {
             VALUES ('unsplash', 'k1', 1, 2, $totalItems, 'STALE_WHILE_REVALIDATE', 0, NULL, '$status', 'hash')
             """.trimIndent()
         )
+    }
+
+    @Test
+    fun migrateFrom7To8_keepsCommittedDataAndAddsReservation() = runTest {
+        val helper = newHelper()
+        helper.createDatabase(version = 7).use { db ->
+            db.insertMetadataPreV4(status = "VALID", totalItems = 1)
+            db.execSQL("UPDATE cache_metadata SET committed_sync_version = 123, version = 'etag'")
+            db.insertItemV1V3V4("/a.jpg", "a.jpg", "image/jpeg", 123, mediaKindColumn = true)
+        }
+        helper.runMigrationsAndValidate(8, sourceCacheMigrations.toList()).use { db ->
+            assertEquals(123L, db.queryLong("SELECT committed_sync_version FROM cache_metadata"))
+            assertEquals("etag", db.queryString("SELECT version FROM cache_metadata"))
+            assertEquals(0L, db.queryLong("SELECT last_reserved_sync_version FROM cache_metadata"))
+            assertEquals(123L, db.queryLong("SELECT sync_version FROM cached_items"))
+        }
+    }
+
+    @Test
+    fun migrateFrom1To8_keepsCommittedDataThroughFullUpgrade() = runTest {
+        val helper = newHelper()
+        helper.createDatabase(version = 1).use { db ->
+            db.insertMetadataPreV4(status = "VALID", totalItems = 1)
+            db.insertItemV1V3V4("/a.jpg", "a.jpg", "image/jpeg", 123, mediaKindColumn = false)
+        }
+        helper.runMigrationsAndValidate(8, sourceCacheMigrations.toList()).use { db ->
+            assertEquals(123L, db.queryLong("SELECT committed_sync_version FROM cache_metadata"))
+            assertEquals(0L, db.queryLong("SELECT last_reserved_sync_version FROM cache_metadata"))
+            assertEquals(cachedShuffleKey("/a.jpg").toLong(), db.queryLong("SELECT shuffle_key FROM cached_items"))
+        }
     }
 
     @Test

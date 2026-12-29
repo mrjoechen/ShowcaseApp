@@ -3,7 +3,7 @@ package com.alpha.showcase.common.repo
 import LocalImageLoader
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.test.runDesktopComposeUiTest
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.decode.DataSource
@@ -167,7 +167,7 @@ class ImmichPlaybackRefreshTest {
         try {
             assets = listOf("a")
             missingPreview = true
-            val items = runBlocking { open(scope) }
+            val items = open(scope)
             val media = MediaItemState(items[0])
             setContent {
                 CompositionLocalProvider(LocalImageLoader provides loader) {
@@ -178,13 +178,13 @@ class ImmichPlaybackRefreshTest {
             missingPreview = false
             token = "second"
             failListing = true
-            runBlocking { items.refreshSource() }
+            items.refreshSource()
             mainClock.advanceTimeBy(500)
             waitForIdle()
             assertNotNull(media.error)
             assertEquals(listOf("Bearer first"), requests)
             failListing = false
-            runBlocking { items.refreshSource() }
+            items.refreshSource()
             waitUntil(timeoutMillis = 5000) { media.ready }
             assertEquals(listOf("Bearer first", "Bearer second"), requests)
             assertEquals(0, items.generation)
@@ -195,7 +195,7 @@ class ImmichPlaybackRefreshTest {
     @Test fun onlyAnUnauthorizedVisibleImageNeedsToReloadAfterLogin() = runDesktopComposeUiTest {
         val scope = CoroutineScope(Dispatchers.Main)
         try {
-            val items = runBlocking { open(scope) }
+            val items = open(scope)
             val media = MediaItemState(items[0])
             token = "second"
             setContent {
@@ -205,11 +205,11 @@ class ImmichPlaybackRefreshTest {
             }
             waitUntil(timeoutMillis = 5000) { media.error != null }
             assertEquals(listOf("Bearer first"), requests)
-            runBlocking { items.refreshSource() }
+            items.refreshSource()
             waitUntil(timeoutMillis = 5000) { media.ready }
             val displayed = media.displayedImage
             token = "third"
-            runBlocking { items.refreshSource() }
+            items.refreshSource()
             mainClock.advanceTimeBy(500)
             waitForIdle()
             assertSame(displayed, media.displayedImage)

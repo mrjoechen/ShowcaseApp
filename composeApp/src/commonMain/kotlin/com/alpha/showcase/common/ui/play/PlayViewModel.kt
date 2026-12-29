@@ -38,6 +38,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.coroutines.cancellation.CancellationException
@@ -421,27 +424,31 @@ open class PlayViewModel(repo: RepoManager? = null) {
                         UiState.Error("No content found!")
                     } else {
                         val items = PagingPlayItems.fromList(fullResult.data, coroutineScope)
+                        // One session owns both the scan (including token rotation) and publication.
+                        val updates = Mutex()
                         items.refreshSource = {
-                            // Non-cache sources already load a complete list. Compare it
-                            // in memory, retaining existing objects for unchanged entries.
-                            val old = items.loadedPages()[0].orEmpty()
-                            val prepared = withContext(Dispatchers.Default) {
-                                val result = readSource(refreshing = true)
-                                val fresh = (result as? UiState.Content)?.data
-                                if (fresh == null || fresh == old) null else {
-                                    val existing = old.associateBy(::stableMediaKey)
-                                    val updated = fresh.map { item ->
-                                        existing[stableMediaKey(item)]?.takeIf { it == item } ?: item
+                            updates.withLock {
+                                // Non-cache sources already load a complete list. Compare it
+                                // in memory, retaining existing objects for unchanged entries.
+                                val old = items.loadedPages()[0].orEmpty()
+                                val prepared = withContext(Dispatchers.Default) {
+                                    val result = readSource(refreshing = true)
+                                    val fresh = (result as? UiState.Content)?.data
+                                    if (fresh == null || fresh == old) null else {
+                                        val existing = old.associateBy(::stableMediaKey)
+                                        val updated = fresh.map { item ->
+                                            existing[stableMediaKey(item)]?.takeIf { it == item } ?: item
+                                        }
+                                        PreparedPagingRefresh(
+                                            totalCount = updated.size,
+                                            firstPage = updated,
+                                            commitCandidatePin = { true },
+                                            locateSuccessor = listSuccessors(old, updated),
+                                        )
                                     }
-                                    PreparedPagingRefresh(
-                                        totalCount = updated.size,
-                                        firstPage = updated,
-                                        commitCandidatePin = { true },
-                                        locateSuccessor = listSuccessors(old, updated),
-                                    )
                                 }
+                                if (prepared != null) items.publishSourceRefresh { prepared }
                             }
-                            if (prepared != null) items.refreshPrepared { prepared }
                         }
                         UiState.Content(items)
                     }
@@ -600,25 +607,25 @@ open class PlayViewModel(repo: RepoManager? = null) {
                 located
             },
         )
+        // The initial sync observer, timer and expired-page recovery all change
+        // the same pin. Keep ownership until the reducer has installed the new pages.
+        val updates = Mutex()
         suspend fun reconcileCommittedMedia() = withContext(Dispatchers.Default) {
             val current = session.info
-            val newVersion = sourceRepo.resolveCommittedSyncVersion(current)
+            // An absent commit is not a successful scan of an empty directory.
+            val newVersion = sourceRepo.resolveCommittedSyncVersion(current) ?: return@withContext
+            val sameVersion = newVersion == current.committedSyncVersion
+            if (sameVersion && !current.initialSnapshot) return@withContext
             val candidate = current.copy(committedSyncVersion = newVersion, initialSnapshot = false)
             val count = sourceRepo.countMedia(candidate, supportVideo)
             val oldCount = pagingItems.totalCount
-            val sameVersion = newVersion == current.committedSyncVersion
-            if (sameVersion && count == oldCount) {
-                if (!current.initialSnapshot) return@withContext
-                if (snapshotMaxId != null) {
-                    session.commitCandidate(current, candidate)
-                    return@withContext
-                }
+            if (sameVersion && count == oldCount && snapshotMaxId != null) {
+                session.commitCandidate(current, candidate)
+                return@withContext
             }
 
             // Unbounded first snapshots use insertion order until the scan completes.
-            val diff = if (!sameVersion && !current.initialSnapshot &&
-                current.committedSyncVersion != null && newVersion != null
-            ) {
+            val diff = if (!sameVersion && !current.initialSnapshot && current.committedSyncVersion != null) {
                 sourceRepo.mediaDiff(current, newVersion, supportVideo).takeIf {
                     // A much older generation may have fallen out of grace retention.
                     oldCount + it.added.size - it.removed.size == count
@@ -633,7 +640,7 @@ open class PlayViewModel(repo: RepoManager? = null) {
             }
 
             val removed = diff?.removed.orEmpty()
-            pagingItems.refreshPrepared(claimIf = { session.info === current }) {
+            pagingItems.publishSourceRefresh(claimIf = { session.info === current }) {
                 prepareCandidateRefresh(
                     candidate = candidate,
                     api = api,
@@ -646,30 +653,39 @@ open class PlayViewModel(repo: RepoManager? = null) {
                     },
                 )
             }
-            Unit
         }
         if (observeInitialSync) {
-            observeSyncCompletion(cachedInfo, coroutineScope, ::reconcileCommittedMedia)
+            observeSyncCompletion(cachedInfo, coroutineScope) {
+                updates.withLock { reconcileCommittedMedia() }
+            }
         }
         pagingItems.refreshSource = {
+            // Join the cache's in-flight scan without blocking recovery of a purged page.
             val refreshed = withContext(Dispatchers.Default) {
                 sourceRepo.ensureCacheReady(api, recursive, supportVideo, forceRefresh = true).getOrThrow()
             }
-            if (refreshed?.syncCompletion?.await() is CacheSyncResult.Completed) {
-                reconcileCommittedMedia()
+            if (refreshed != null) {
+                refreshed.syncCompletion.await()
+                // A superseded scan can fail while another writer successfully commits.
+                updates.withLock { reconcileCommittedMedia() }
             }
         }
         session.onPinLost = { recovery ->
-            pagingItems.refreshPrepared(
-                claimIf = { session.isCurrent(recovery) },
-                onAbandoned = { session.abandonRecovery(recovery) },
-            ) {
-                prepareCandidateRefresh(
-                    candidate = recovery.candidate,
-                    api = api,
-                    order = order,
-                    commitCandidatePin = { session.commitRecovery(recovery) },
-                )
+            coroutineScope.launch {
+                try {
+                    updates.withLock {
+                        pagingItems.publishSourceRefresh(claimIf = { session.isCurrent(recovery) }) {
+                            prepareCandidateRefresh(
+                                candidate = recovery.candidate,
+                                api = api,
+                                order = order,
+                                commitCandidatePin = { session.commitRecovery(recovery) },
+                            )
+                        }
+                    }
+                } finally {
+                    session.abandonRecovery(recovery)
+                }
             }
         }
         return UiState.Content(pagingItems)

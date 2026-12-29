@@ -11,7 +11,12 @@ import com.alpha.showcase.common.ui.vm.UiState
 import getPlatform
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -42,6 +47,38 @@ class LocalSourceRepoTest {
     @AfterTest
     fun tearDown() {
         root.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun concurrentRefreshesCannotPublishAnOlderDirectoryAfterANewerOne() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val platform = object : Platform by getPlatform() {
+            override fun listFilesForRefresh(path: String): List<LocalFile> {
+                val scan = calls.incrementAndGet()
+                if (scan == 1) {
+                    entered.complete(Unit)
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                return listOf(LocalFile("/$scan.jpg", "$scan.jpg", false, 1, "image/jpeg", "1"))
+            }
+        }
+        val manager = RepoManager(localSourceRepo = LocalSourceRepo { platform })
+        withTimeout(10_000) {
+            val result = PlayViewModel(manager).getPagedImageFileInfo(source, coroutineScope = this)
+            val items = (result as UiState.Content).data
+            val first = async { items.refreshSource() }
+            entered.await()
+            val next = async(start = CoroutineStart.UNDISPATCHED) {
+                items.refreshSource()
+                items[0]
+            }
+            release.countDown()
+            first.await()
+            assertEquals("/2.jpg", next.await())
+            assertEquals("/2.jpg", items[0])
+        }
     }
 
     @Test

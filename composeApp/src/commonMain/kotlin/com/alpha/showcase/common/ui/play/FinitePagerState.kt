@@ -39,6 +39,7 @@ class FinitePagerCountController internal constructor(
     private var keyOffset by mutableIntStateOf(0)
 
     internal fun pageKey(page: Int): Int = page + keyOffset
+    internal fun pageForKey(key: Int): Int? = (key - keyOffset).takeIf { it in 0 until displayCount }
 
     // The generation this controller has adopted. While it matches the live one,
     // item() reads live data and the window keeps recording; when a refresh lands

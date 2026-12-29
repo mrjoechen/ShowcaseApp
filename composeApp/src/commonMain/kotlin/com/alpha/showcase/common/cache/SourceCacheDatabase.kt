@@ -29,7 +29,7 @@ import kotlinx.coroutines.Dispatchers
         CacheMetadata::class,
         GallerySourceMedia::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
@@ -274,6 +274,16 @@ private val sourceCacheMigration6To7 = object : Migration(6, 7) {
     }
 }
 
+private val sourceCacheMigration7To8 = object : Migration(7, 8) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        // The first reservation also checks committed metadata and existing item
+        // versions, so old databases need no row-by-row backfill.
+        connection.executeSQL(
+            "ALTER TABLE cache_metadata ADD COLUMN last_reserved_sync_version INTEGER NOT NULL DEFAULT 0"
+        )
+    }
+}
+
 private fun buildUpdateMediaKindSql(
     mediaKind: Int,
     mimePrefix: String,
@@ -301,6 +311,7 @@ internal val sourceCacheMigrations: Array<Migration> = arrayOf(
     sourceCacheMigration4To5,
     sourceCacheMigration5To6,
     sourceCacheMigration6To7,
+    sourceCacheMigration7To8,
 )
 
 internal object SourceCacheDatabaseProvider {

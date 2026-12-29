@@ -384,7 +384,7 @@ class NetworkFileCacheServiceInitialReadTest {
         }
     }
 
-    private class RecordingSQLiteDriver(
+    internal class RecordingSQLiteDriver(
         private val delegate: SQLiteDriver,
     ) : SQLiteDriver {
         private val statements = CopyOnWriteArrayList<String>()
@@ -397,6 +397,10 @@ class NetworkFileCacheServiceInitialReadTest {
 
         fun clear() {
             statements.clear()
+        }
+
+        fun mediaDiffCount(): Int = statements.count {
+            normalizeSql(it).contains("left join cached_items as other")
         }
 
         fun cachedItemSelects(): List<String> = statements.filter {

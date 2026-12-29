@@ -5,16 +5,23 @@ import com.alpha.showcase.common.networkfile.storage.remote.Ftp
 import com.alpha.showcase.common.networkfile.util.RConfig
 import com.alpha.showcase.common.repo.FtpSourceRepo
 import com.alpha.showcase.common.utils.getExtension
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.apache.commons.net.ftp.FTPClient
+import org.apache.commons.net.ftp.FTPFile
+import org.apache.commons.net.ftp.FTPReply
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 
-class NativeFtpSourceRepo : FtpSourceRepo {
-
-    private var ftpClient: FTPClient? = null
+class NativeFtpSourceRepo(
+    private val clientFactory: () -> FTPClient = ::FTPClient,
+) : FtpSourceRepo {
 
     override suspend fun getItem(remoteApi: Ftp): Result<NetworkFile> {
         TODO("Not yet implemented")
@@ -23,66 +30,89 @@ class NativeFtpSourceRepo : FtpSourceRepo {
     override suspend fun getItems(
         remoteApi: Ftp,
         recursive: Boolean,
-        filter: ((NetworkFile) -> Boolean)?
-    ): Result<List<NetworkFile>> {
-        return try {
-            initConnection(remoteApi, 15000)
-            
-            val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
-            val files = withContext(Dispatchers.IO){
-                withTimeout(30000) { // 30 second timeout for FTP operations
-                    if (recursive) {
-                        listFilesRecursively(remoteApi, path)
-                    } else {
-                        listFiles(remoteApi, path)
+        filter: ((NetworkFile) -> Boolean)?,
+    ): Result<List<NetworkFile>> = withConnection(remoteApi, 30_000, "FTP operation") { path ->
+        val files = if (recursive) listFilesRecursively(remoteApi, path) else listFiles(remoteApi, path)
+        if (filter == null) files else files.filter(filter)
+    }
+
+    override suspend fun getFileDirItems(remoteApi: Ftp): Result<List<NetworkFile>> =
+        withConnection(remoteApi, 15_000, "FTP directory listing") { path ->
+            listFilesAndDirs(remoteApi, path)
+        }
+
+    // Keep the handles local. A cancelled blocking listing can outlive its playback page.
+    private suspend fun withConnection(
+        remoteApi: Ftp,
+        timeoutMillis: Long,
+        operation: String,
+        fetch: suspend FTPClient.(String) -> List<NetworkFile>,
+    ): Result<List<NetworkFile>> = try {
+        withContext(Dispatchers.IO) {
+            val client = clientFactory()
+            try {
+                withTimeout(15_000) {
+                    client.connectTimeout = 15_000
+                    client.defaultTimeout = 15_000
+                    // The data socket used by LIST is separate from the control socket.
+                    @Suppress("DEPRECATION") // Android 24/25 lack java.time.Duration.
+                    client.setDataTimeout(timeoutMillis.toInt())
+                    client.controlEncoding = StandardCharsets.UTF_8.name()
+                    client.connect(remoteApi.host, remoteApi.port)
+                    currentCoroutineContext().ensureActive()
+                    if (!client.login(remoteApi.user, RConfig.decryptBlocking(remoteApi.passwd))) {
+                        throw IOException("FTP login failed (reply ${client.replyCode})")
+                    }
+                    client.enterLocalPassiveMode()
+                    client.setFileType(FTPClient.BINARY_FILE_TYPE)
+                    try {
+                        client.sendCommand("OPTS UTF8 ON")
+                    } catch (_: IOException) {
+                        // Some servers do not support OPTS UTF8.
                     }
                 }
-            }
-            
-            val filteredFiles = files.filter { filter?.invoke(it) ?: true }
-            Result.success(filteredFiles)
-        } catch (e: TimeoutCancellationException) {
-            e.printStackTrace()
-            Result.failure(Exception("FTP operation timed out"))
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(e)
-        } finally {
-            closeConnection()
-        }
-    }
-
-    private suspend fun initConnection(remoteApi: Ftp, timeout: Long = 15000) {
-        withTimeout(timeout) {
-            withContext(Dispatchers.IO) {
-                ftpClient = FTPClient()
-                // Configure FTP client timeouts
-                ftpClient!!.connectTimeout = timeout.toInt()
-                ftpClient!!.defaultTimeout = timeout.toInt()
-                
-                // 设置控制连接编码为UTF-8以支持中文
-                ftpClient!!.controlEncoding = StandardCharsets.UTF_8.name()
-                
-                ftpClient!!.connect(remoteApi.host, remoteApi.port)
-                ftpClient!!.login(remoteApi.user, RConfig.decryptBlocking(remoteApi.passwd))
-                ftpClient!!.enterLocalPassiveMode()
-                ftpClient!!.setFileType(FTPClient.BINARY_FILE_TYPE)
-                
-                // 尝试发送OPTS UTF8 ON命令来启用UTF-8支持
+                val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
+                Result.success(withTimeout(timeoutMillis) { client.fetch(path) })
+            } finally {
                 try {
-                    ftpClient!!.sendCommand("OPTS UTF8 ON")
+                    if (currentCoroutineContext().isActive && client.isConnected) client.logout()
                 } catch (e: Exception) {
-                    // 如果服务器不支持UTF8命令，忽略错误
+                    e.printStackTrace()
+                }
+                try {
+                    client.disconnect()
+                } catch (e: Exception) {
+                    e.printStackTrace()
                 }
             }
         }
+    } catch (e: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(Exception("$operation timed out", e))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(e)
     }
 
-    private fun listFiles(remoteApi: Ftp, path: String): List<NetworkFile> {
+    private suspend fun FTPClient.readDirectory(path: String): Array<FTPFile> {
+        currentCoroutineContext().ensureActive()
+        val files = listFiles(path)
+        currentCoroutineContext().ensureActive()
+        // Commons Net can return an empty or partial array even when LIST failed.
+        // A rejected subdirectory invalidates the whole recursive listing.
+        if (!FTPReply.isPositiveCompletion(replyCode)) {
+            throw IOException("FTP directory listing failed (reply $replyCode)")
+        }
+        return files
+    }
+
+    private suspend fun FTPClient.listFiles(remoteApi: Ftp, path: String): List<NetworkFile> {
         val files = mutableListOf<NetworkFile>()
         
         try {
-            val ftpFiles = ftpClient!!.listFiles(path)
+            val ftpFiles = readDirectory(path)
             
             for (ftpFile in ftpFiles) {
                 if (ftpFile.name == "." || ftpFile.name == "..") continue
@@ -113,11 +143,11 @@ class NativeFtpSourceRepo : FtpSourceRepo {
         return files
     }
 
-    private fun listFilesRecursively(remoteApi: Ftp, path: String): List<NetworkFile> {
+    private suspend fun FTPClient.listFilesRecursively(remoteApi: Ftp, path: String): List<NetworkFile> {
         val allFiles = mutableListOf<NetworkFile>()
 
         try {
-            val ftpFiles = ftpClient!!.listFiles(path)
+            val ftpFiles = readDirectory(path)
 
             for (ftpFile in ftpFiles) {
                 if (ftpFile.name == "." || ftpFile.name == "..") continue
@@ -150,47 +180,11 @@ class NativeFtpSourceRepo : FtpSourceRepo {
         return allFiles
     }
 
-    private suspend fun closeConnection() {
-        try {
-            withContext(Dispatchers.IO) {
-                ftpClient?.logout()
-                ftpClient?.disconnect()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            ftpClient = null
-        }
-    }
-
-    override suspend fun getFileDirItems(remoteApi: Ftp): Result<List<NetworkFile>> {
-        return try {
-            initConnection(remoteApi, 15000)
-            val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
-            val files = withTimeout(15000) {
-                withContext(Dispatchers.IO){
-                 // 15 second timeout for directory listing
-                    listFilesAndDirs(remoteApi, path)
-                }
-            }
-            
-            Result.success(files)
-        } catch (e: TimeoutCancellationException) {
-            e.printStackTrace()
-            Result.failure(Exception("FTP directory listing timed out"))
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(e)
-        } finally {
-            closeConnection()
-        }
-    }
-    
-    private fun listFilesAndDirs(remoteApi: Ftp, path: String): List<NetworkFile> {
+    private suspend fun FTPClient.listFilesAndDirs(remoteApi: Ftp, path: String): List<NetworkFile> {
         val files = mutableListOf<NetworkFile>()
         
         try {
-            val ftpFiles = ftpClient!!.listFiles(path)
+            val ftpFiles = readDirectory(path)
             
             for (ftpFile in ftpFiles) {
                 if (ftpFile.name == "." || ftpFile.name == "..") continue

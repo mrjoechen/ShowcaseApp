@@ -59,6 +59,9 @@ private fun shuffleMultiplier(seed: Long): Long = (seed and Int.MAX_VALUE.toLong
 private class CacheSyncGenerationExhaustedException :
     IllegalStateException("Cache sync generation exhausted at Long.MAX_VALUE")
 
+private class SupersededCacheSyncException :
+    IllegalStateException("Another sync replaced this cache reservation")
+
 sealed class CacheSyncStatus {
     abstract val syncId: Long
     abstract val sourceKey: String
@@ -134,14 +137,8 @@ class NetworkFileCacheService(
 ) {
 
     companion object {
-        /**
-         * Process-wide instance for the default database. The per-source sync
-         * mutual exclusion ([inFlightRuns]) is instance state, so every consumer
-         * of the default DB MUST share this instance —
-         * two services syncing the same source would delete each other's version
-         * rows and commit incomplete data. Tests construct private instances on
-         * their own in-memory databases, which keeps them isolated by design.
-         */
+        // Share traversal and completion within a process. Independent processes
+        // arbitrate writes through each source's persistent reservation.
         val shared: NetworkFileCacheService by lazy { NetworkFileCacheService() }
     }
 
@@ -176,10 +173,8 @@ class NetworkFileCacheService(
     private class SyncRun(
         val completion: CompletableDeferred<CacheSyncResult> = CompletableDeferred(),
         var activeVersion: Long? = null,
-        // Set when a non-forced owner discovers that another run committed fresh
-        // data after this caller's initial metadata read but before acquisition.
-        // First-sync waiters then pin that committed generation instead of
-        // interpreting an AlreadyFresh run with no active version as a failure.
+        // A known committed fallback, captured either on an AlreadyFresh decision
+        // or when another process superseded this scan before settlement.
         var reusedCommittedVersion: Long? = null,
         // Any forceRefresh joiner upgrades the shared run before the owner decides
         // whether it may settle as AlreadyFresh. Guarded by refreshLock.
@@ -244,21 +239,9 @@ class NetworkFileCacheService(
     private val _syncStatus = MutableSharedFlow<CacheSyncStatus>(replay = 1, extraBufferCapacity = 8)
     val syncStatus: SharedFlow<CacheSyncStatus> = _syncStatus.asSharedFlow()
 
-    // Process-wide CAS keeps concurrent different-source runs unique. Before each
-    // run the counter is also raised above that source's persistent floor, so a
-    // restart or wall-clock rollback can never reuse an existing DB generation.
-    // Used both as the DB sync_version and the CacheSyncStatus syncId.
+    // Progress events are local to this service. A source's durable generation
+    // counter is separate so exhaustion on one key cannot block other keys.
     private val syncIdCounter = atomic(currentTimeMillis())
-
-    private fun nextSyncId(persistedFloor: Long): Long {
-        while (true) {
-            val observed = syncIdCounter.value
-            val floor = maxOf(observed, currentTimeMillis(), persistedFloor)
-            if (floor == Long.MAX_VALUE) throw CacheSyncGenerationExhaustedException()
-            val next = floor + 1
-            if (syncIdCounter.compareAndSet(observed, next)) return next
-        }
-    }
 
     private val metadataJson = Json {
         ignoreUnknownKeys = true
@@ -647,6 +630,62 @@ class NetworkFileCacheService(
         return run
     }
 
+    /**
+     * Claim a generation before starting network I/O. A second process can take
+     * over even if the previous owner died before writing its first batch. Keep
+     * the row id stable until deletion so a re-added source has a new identity.
+     */
+    private suspend fun reserveSync(
+        sourceType: String,
+        sourceKey: String,
+        configHash: String,
+        recursive: Boolean,
+        policy: CachePolicy,
+    ): CacheMetadata = withCacheTransaction {
+        val prior = metadataDao.getBySource(sourceType, sourceKey)
+        val now = currentTimeMillis()
+        // A migrated source may have committed-empty metadata or abandoned
+        // rows newer than its metadata. Neither alone is a sufficient floor.
+        val floor = maxOf(
+            now,
+            prior?.lastReservedSyncVersion ?: 0L,
+            prior?.committedSyncVersion ?: 0L,
+            itemDao.maxSyncVersionBySource(sourceType, sourceKey) ?: 0L,
+        )
+        if (floor == Long.MAX_VALUE) throw CacheSyncGenerationExhaustedException()
+        val reservation = CacheMetadata(
+            id = prior?.id ?: 0L,
+            sourceType = sourceType,
+            sourceKey = sourceKey,
+            lastUpdated = now,
+            nextUpdateTime = now,
+            totalItems = prior?.totalItems ?: 0,
+            updateStrategy = policy.strategy,
+            isRecursive = recursive,
+            version = prior?.version,
+            status = CacheMetadata.STATUS_UPDATING,
+            sourceConfigHash = configHash,
+            // UPDATING permits reads. Never restore the historical marker of an
+            // INVALID source merely because a new scan began.
+            committedSyncVersion = prior?.takeIf { it.hasDisplayableCache() }?.committedSyncVersion ?: 0L,
+            lastReservedSyncVersion = floor + 1,
+        )
+        reservation.copy(id = metadataDao.insertOrReplace(reservation))
+    }
+
+    private fun CacheMetadata?.ownsSync(reservation: CacheMetadata): Boolean =
+        this != null && id == reservation.id && status == CacheMetadata.STATUS_UPDATING &&
+            lastReservedSyncVersion == reservation.lastReservedSyncVersion
+
+    // Check and write under the same transaction. The network traversal itself
+    // never holds the writer connection.
+    private suspend fun <R> withReservedWrite(reservation: CacheMetadata, block: suspend () -> R): R =
+        withCacheTransaction {
+            val current = metadataDao.getBySource(reservation.sourceType, reservation.sourceKey)
+            if (!current.ownsSync(reservation)) throw SupersededCacheSyncException()
+            block()
+        }
+
     private suspend fun <T : RemoteApi> syncCache(
         remoteApi: T,
         recursive: Boolean,
@@ -659,67 +698,23 @@ class NetworkFileCacheService(
         filter: ((NetworkFile) -> Boolean)?,
         run: SyncRun,
     ): Result<List<NetworkFile>> {
-        val existingMetadata = metadataDao.getBySource(sourceType, sourceKey)
-        val syncVersion = try {
-            // Metadata covers committed-empty generations that have no item rows;
-            // MAX(cached_items) additionally covers grace, abandoned and partial
-            // generations. Both are required: flooring from metadata alone can
-            // reuse a higher abandoned version and make insertOrIgnore mix rows.
-            val persistedFloor = maxOf(
-                existingMetadata?.committedSyncVersion ?: 0L,
-                itemDao.maxSyncVersionBySource(sourceType, sourceKey) ?: 0L,
-            )
-            // Allocate before mutating metadata or traversing the source.
-            nextSyncId(persistedFloor)
+        val reservation = try {
+            reserveSync(sourceType, sourceKey, configHash, recursive, policy)
         } catch (cancellation: CancellationException) {
-            // Preserve structured cancellation. The owner path's existing outer
-            // settlement resolves joiners and removes the run registry entry.
             throw cancellation
         } catch (failure: Exception) {
-            // Preflight failures have no version to roll back. Resolve this exact
-            // run explicitly so background callers and joiners cannot hang or be
-            // downgraded to releaseRun's generic safety-net error.
+            // A failed reservation has no staged rows to roll back.
             run.completion.complete(CacheSyncResult.Failed(failure))
             return Result.failure(failure)
         }
-        val syncId = syncVersion
-        val startedAt = currentTimeMillis()
-
-        // Bind the version to this exact completion/run identity. It deliberately
-        // remains readable from the run record after registry cleanup.
-        beforeSyncVersionBindForTest?.invoke()
-        refreshLock.withLock { run.activeVersion = syncVersion }
-
-        metadataDao.insertOrReplace(
-            buildMetadata(
-                existing = existingMetadata,
-                sourceType = sourceType,
-                sourceKey = sourceKey,
-                lastUpdated = startedAt,
-                nextUpdateTime = startedAt,
-                totalItems = existingMetadata?.totalItems ?: 0,
-                policy = policy,
-                recursive = recursive,
-                status = CacheMetadata.STATUS_UPDATING,
-                configHash = configHash,
-                version = existingMetadata?.version,
-                // STATUS_UPDATING itself is considered usable so a normal stale
-                // committed generation stays visible during refresh. Therefore an
-                // INVALID row's historical marker must be cleared at this exact
-                // transition; otherwise changing INVALID -> UPDATING would
-                // accidentally resurrect its abandoned rows for concurrent callers
-                // (and after a process death in this window).
-                committedSyncVersion = existingMetadata
-                    ?.takeIf { it.hasDisplayableCache() }
-                    ?.committedSyncVersion
-                    ?: 0L,
-            )
-        )
-
+        val syncVersion = reservation.lastReservedSyncVersion
+        val syncId = syncIdCounter.incrementAndGet()
         val collected = mutableListOf<NetworkFile>()
         var totalItems = 0
 
         return try {
+            beforeSyncVersionBindForTest?.invoke()
+            refreshLock.withLock { run.activeVersion = syncVersion }
             val streamResult = repository.streamItems(
                 remoteApi = remoteApi,
                 recursive = recursive,
@@ -739,7 +734,9 @@ class NetworkFileCacheService(
                         metadataJson = metadataJson
                     )
                 }
-                val insertResults = itemDao.insertOrIgnore(cacheBatch)
+                val insertResults = withReservedWrite(reservation) {
+                    itemDao.insertOrIgnore(cacheBatch)
+                }
                 val insertedItems = batch.zip(insertResults).mapNotNull { (item, rowId) ->
                     item.takeIf { rowId != -1L }
                 }
@@ -763,40 +760,20 @@ class NetworkFileCacheService(
                 throw streamResult.exceptionOrNull() ?: Exception("Stream items failed")
             }
 
-            // Atomic switch, in ONE transaction: commit the new version in metadata,
-            // purge versions older than the previous committed one, and touch the
-            // access time. Transactionality matters twice over: a reader can never
-            // observe metadata pointing at half-deleted rows, and a failure in any
-            // step rolls the whole switch back — so the catch below (which deletes
-            // THIS run's rows) can never destroy an already-committed new version.
-            //
-            // The PREVIOUS committed version's rows are deliberately RETAINED as a
-            // grace copy: read sessions opened before this sync (including
-            // AlreadyFresh sessions that never observe future syncs) stay pinned to
-            // it and would otherwise page into emptiness the moment we delete it.
-            // It is purged when the NEXT sync commits.
+            // Switch and purge atomically. Keep the previous committed generation
+            // as a grace copy for pinned playback and for computing the diff.
             val finishedAt = currentTimeMillis()
-            val graceVersion = existingMetadata?.committedSyncVersion ?: 0L
-            withCacheTransaction {
+            withReservedWrite(reservation) {
                 metadataDao.insertOrReplace(
-                    buildMetadata(
-                        existing = metadataDao.getBySource(sourceType, sourceKey),
-                        sourceType = sourceType,
-                        sourceKey = sourceKey,
+                    reservation.copy(
                         lastUpdated = finishedAt,
                         nextUpdateTime = finishedAt + policy.ttlMillis,
                         totalItems = totalItems,
-                        policy = policy,
-                        recursive = recursive,
                         status = CacheMetadata.STATUS_VALID,
-                        configHash = configHash,
-                        version = existingMetadata?.version,
-                        // Sync succeeded: this version is now the committed one that
-                        // paged reads should pin to.
                         committedSyncVersion = syncVersion,
                     )
                 )
-                itemDao.deleteBySourceExceptVersions(sourceType, sourceKey, syncVersion, graceVersion)
+                itemDao.deleteBySourceExceptVersions(sourceType, sourceKey, syncVersion, reservation.committedSyncVersion)
                 itemDao.updateLastAccessed(sourceType, sourceKey, finishedAt)
             }
 
@@ -805,105 +782,55 @@ class NetworkFileCacheService(
 
             Result.success(if (collectResult) collected else emptyList())
         } catch (e: Exception) {
-            e.printStackTrace()
-            // Cancellation is allowed to stop traversal, but not the atomic DB
-            // settlement that decides which version survives. Otherwise a cancel
-            // during a suspended DAO call can leave UPDATING metadata and orphaned
-            // partial rows that a later unversioned fallback would expose.
-            withContext(NonCancellable) {
-                val failedAt = currentTimeMillis()
-                // A failed directory scan cannot replace a previously confirmed
-                // listing, even an empty one. Other sources (e.g. paginated APIs)
-                // can still expose partial results over an empty cache.
-                val previousCommittedVersion = existingMetadata
-                    ?.takeIf { it.hasDisplayableCache() }
-                    ?.committedSyncVersion
-                    ?: 0L
-                val keepPrevious = previousCommittedVersion > 0L &&
-                    (remoteApi is WebDav || remoteApi is Smb || itemDao.hasAnyBySourceVersion(
-                        sourceType = sourceType,
-                        sourceKey = sourceKey,
-                        syncVersion = previousCommittedVersion,
-                    ))
-                val shouldCommitPartialResult = totalItems > 0 && !keepPrevious
-
-                // Settle the DB in one transaction (rollback of this run's rows +
-                // metadata rewrite are all-or-nothing), but never let a failing
-                // cleanup escape this catch: the sync must still resolve its
-                // completion as Failed below so observers reconcile and joiners
-                // don't hang. The success path can only throw BEFORE its commit
-                // transaction applies, so this cleanup never sees (and can never
-                // delete) an already-committed new version.
-                runCatching {
-                    withCacheTransaction {
-                        if (!shouldCommitPartialResult) {
-                            // Existing committed cache wins over a partial failed
-                            // refresh: clean up THIS run's rows and keep the old
-                            // committed version pinned.
-                            itemDao.deleteBySourceAndSyncVersion(sourceType, sourceKey, syncVersion)
-                        }
-
-                        val failedMetadata = metadataDao.getBySource(sourceType, sourceKey)
-                        val committedVersion = if (shouldCommitPartialResult) {
-                            // First sync produced inserted rows before a later page
-                            // failed (for example API rate limit). Keep that partial
-                            // result and schedule a retry soon.
-                            syncVersion
-                        } else {
-                            previousCommittedVersion
-                        }
-                        val survivorCount = if (shouldCommitPartialResult) {
-                            totalItems
-                        } else {
-                            existingMetadata
-                                ?.takeIf { previousCommittedVersion > 0L }
-                                ?.totalItems
-                                ?: 0
-                        }
-                        metadataDao.insertOrReplace(
-                            buildMetadata(
-                                existing = failedMetadata,
-                                sourceType = sourceType,
-                                sourceKey = sourceKey,
-                                lastUpdated = failedAt,
-                                nextUpdateTime = failedAt + REFRESH_RETRY_DELAY_MS,
-                                totalItems = survivorCount,
-                                policy = policy,
-                                recursive = recursive,
-                                // A surviving committed generation keeps the cache
-                                // VALID even when it is EMPTY (survivorCount == 0):
-                                // flipping a legitimate committed-empty cache to
-                                // INVALID on a failed refresh would destroy the
-                                // offline "known empty" answer.
-                                status = if (survivorCount > 0 || committedVersion > 0) {
-                                    CacheMetadata.STATUS_VALID
-                                } else {
-                                    CacheMetadata.STATUS_INVALID
-                                },
-                                configHash = configHash,
-                                version = failedMetadata?.version,
-                                committedSyncVersion = committedVersion,
-                            )
-                        )
-                    }
-                }.onFailure { it.printStackTrace() }
-
-                // Joiners must never receive a raw CancellationException as their
-                // failure cause: the OWNER was cancelled, not the joiner, and a
-                // cause that upstream code rethrows as cancellation would silently
-                // kill an unrelated coroutine. Wrap it; the owner itself still
-                // rethrows the original below.
-                val terminalError = if (e is CancellationException) {
-                    Exception("Sync cancelled before completion", e)
-                } else {
-                    e
+            if (e !is SupersededCacheSyncException) e.printStackTrace()
+            try {
+                if (e !is CancellationException && reservation.committedSyncVersion == 0L) {
+                    awaitFirstSyncTakeover(reservation)
                 }
-                _syncStatus.tryEmit(CacheSyncStatus.Failed(syncId, sourceKey, terminalError))
-                run.completion.complete(CacheSyncResult.Failed(terminalError))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (lookupFailure: Exception) {
+                // A failed fallback lookup must not mask the original sync failure.
+                lookupFailure.printStackTrace()
+            } finally {
+                withContext(NonCancellable) {
+                    val fallback = runCatching {
+                        settleFailedSync(reservation, remoteApi, totalItems)
+                    }.onFailure { it.printStackTrace() }.getOrNull()
+                    if (fallback != null) {
+                        refreshLock.withLock { run.reusedCommittedVersion = fallback }
+                    }
+
+                    // Only the owner was cancelled. Keep joiners' jobs alive.
+                    val terminalError = if (e is CancellationException) {
+                        Exception("Sync cancelled before completion", e)
+                    } else {
+                        e
+                    }
+                    _syncStatus.tryEmit(CacheSyncStatus.Failed(syncId, sourceKey, terminalError))
+                    run.completion.complete(CacheSyncResult.Failed(terminalError))
+                }
             }
 
             if (e is CancellationException) throw e
             Result.failure(e)
+        }
+    }
+
+    // A second process can take over while the first page is already visible.
+    // Keep that preview and its completion alive until a committed version is
+    // available. Never hold a transaction or the registry lock across a delay.
+    private suspend fun awaitFirstSyncTakeover(reservation: CacheMetadata) {
+        withTimeoutOrNull(EARLY_RETURN_TIMEOUT_MS) {
+            while (true) {
+                if (refreshLock.withLock { reservation.sourceKey in deletedSourceKeys }) break
+                val current = metadataDao.getBySource(reservation.sourceType, reservation.sourceKey) ?: break
+                if (current.id != reservation.id ||
+                    current.lastReservedSyncVersion <= reservation.lastReservedSyncVersion ||
+                    current.status != CacheMetadata.STATUS_UPDATING || current.hasDisplayableCache()
+                ) break
+                delay(EARLY_RETURN_POLL_INTERVAL_MS)
+            }
         }
     }
 
@@ -1045,38 +972,54 @@ class NetworkFileCacheService(
         return serializedSource.encodeUtf8().sha256().hex()
     }
 
-    private fun buildMetadata(
-        existing: CacheMetadata?,
-        sourceType: String,
-        sourceKey: String,
-        lastUpdated: Long,
-        nextUpdateTime: Long,
+    /**
+     * Roll back only this owner's writes. If another process took over, capture
+     * its committed pin for this run's waiters without changing its metadata.
+     */
+    private suspend fun settleFailedSync(
+        reservation: CacheMetadata,
+        remoteApi: RemoteApi,
         totalItems: Int,
-        policy: CachePolicy,
-        recursive: Boolean,
-        status: String,
-        configHash: String,
-        version: String?,
-        // Defaults to preserving the existing committed version: an UPDATING write
-        // (sync in progress) must NOT advance it. Pass a new version only when it
-        // is safe for readers to pin to those rows: either after a successful sync
-        // or after a first-sync partial result that is better than clearing the UI.
-        committedSyncVersion: Long = existing?.committedSyncVersion ?: 0L,
-    ): CacheMetadata {
-        return CacheMetadata(
-            id = existing?.id ?: 0,
-            sourceType = sourceType,
-            sourceKey = sourceKey,
-            lastUpdated = lastUpdated,
-            nextUpdateTime = nextUpdateTime,
-            totalItems = totalItems,
-            updateStrategy = policy.strategy,
-            isRecursive = recursive,
-            version = version,
-            status = status,
-            sourceConfigHash = configHash,
-            committedSyncVersion = committedSyncVersion,
+    ): Long? = withCacheTransaction {
+        val sourceType = reservation.sourceType
+        val sourceKey = reservation.sourceKey
+        val syncVersion = reservation.lastReservedSyncVersion
+        val current = metadataDao.getBySource(sourceType, sourceKey)
+        // Deletion also removed our staged rows. A new source with the same key
+        // may have reused a version, so leave all of its rows alone.
+        if (current == null || current.id != reservation.id) return@withCacheTransaction null
+        if (!current.ownsSync(reservation)) {
+            if (current.committedSyncVersion != syncVersion) {
+                itemDao.deleteBySourceAndSyncVersion(sourceType, sourceKey, syncVersion)
+            }
+            return@withCacheTransaction current.takeIf { it.hasDisplayableCache() }?.committedSyncVersion
+        }
+
+        // A failed directory scan cannot replace even a confirmed empty listing.
+        // Paginated APIs may retain a first partial result over an empty cache.
+        val previous = reservation.committedSyncVersion
+        val keepPrevious = previous > 0L && (
+            remoteApi is WebDav || remoteApi is Smb ||
+                itemDao.hasAnyBySourceVersion(sourceType, sourceKey, previous)
+            )
+        val commitPartial = totalItems > 0 && !keepPrevious
+        if (!commitPartial) itemDao.deleteBySourceAndSyncVersion(sourceType, sourceKey, syncVersion)
+        val committed = if (commitPartial) syncVersion else previous
+        val failedAt = currentTimeMillis()
+        metadataDao.insertOrReplace(
+            reservation.copy(
+                lastUpdated = failedAt,
+                nextUpdateTime = failedAt + REFRESH_RETRY_DELAY_MS,
+                totalItems = when {
+                    commitPartial -> totalItems
+                    keepPrevious -> reservation.totalItems
+                    else -> 0
+                },
+                status = if (committed > 0L) CacheMetadata.STATUS_VALID else CacheMetadata.STATUS_INVALID,
+                committedSyncVersion = committed,
+            )
         )
+        null
     }
 
     @Serializable

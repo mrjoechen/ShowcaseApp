@@ -10,6 +10,7 @@ import com.alpha.showcase.common.utils.Log
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -269,14 +270,15 @@ class PagingPlayItems(
     private class RefreshTicket(
         val generationAtClaim: Int,
         val onAbandoned: () -> Unit,
+        private val completion: CompletableDeferred<Unit>?,
     ) {
         private val settled = atomic(false)
 
-        fun markCommitted() {
-            settled.compareAndSet(expect = false, update = true)
+        fun settle(): Boolean {
+            if (!settled.compareAndSet(expect = false, update = true)) return false
+            completion?.complete(Unit)
+            return true
         }
-
-        fun markAbandoned(): Boolean = settled.compareAndSet(expect = false, update = true)
     }
 
     private class ActiveRefreshWork(val ticket: RefreshTicket) {
@@ -366,6 +368,22 @@ class PagingPlayItems(
     }
 
     /**
+     * A source refresh must not start its next comparison against a page still
+     * awaiting publication. Release the caller on commit, abandonment or page exit.
+     */
+    internal suspend fun publishSourceRefresh(
+        claimIf: () -> Boolean = { true },
+        prepare: suspend () -> PreparedPagingRefresh?,
+    ) {
+        val completion = CompletableDeferred<Unit>(coroutineScope.coroutineContext[Job])
+        try {
+            if (refreshPrepared(claimIf, completion = completion, prepare = prepare)) completion.await()
+        } finally {
+            completion.cancel()
+        }
+    }
+
+    /**
      * Prepare a candidate count/page/pin off the reducer, then publish them in one
      * non-suspending reducer commit. A failed preparation leaves the currently
      * visible dataset untouched and is retried by the same bounded policy as
@@ -374,9 +392,10 @@ class PagingPlayItems(
     internal fun refreshPrepared(
         claimIf: () -> Boolean = { true },
         onAbandoned: () -> Unit = {},
+        completion: CompletableDeferred<Unit>? = null,
         prepare: suspend () -> PreparedPagingRefresh?,
     ): Boolean {
-        val ticket = claimRefreshTicket(claimIf, onAbandoned) ?: return false
+        val ticket = claimRefreshTicket(claimIf, onAbandoned, completion) ?: return false
         if (!enqueueRefreshCommand(RefreshRequested(ticket, prepare))) {
             abandonTicket(ticket)
             return false
@@ -406,6 +425,7 @@ class PagingPlayItems(
     private fun claimRefreshTicket(
         claimIf: () -> Boolean,
         onAbandoned: () -> Unit,
+        completion: CompletableDeferred<Unit>? = null,
     ): RefreshTicket? {
         var previousTicket: RefreshTicket? = null
         var previousJob: Job? = null
@@ -419,6 +439,7 @@ class PagingPlayItems(
             RefreshTicket(
                 generationAtClaim = _generation.intValue,
                 onAbandoned = onAbandoned,
+                completion = completion,
             ).also { latestRefreshTicket.value = it }
         }
 
@@ -565,7 +586,7 @@ class PagingPlayItems(
                     _generation.intValue = _generation.intValue + 1
                     _totalCount.intValue = 0
                 }
-                if (ownsCommit) command.ticket.markCommitted()
+                if (ownsCommit) command.ticket.settle()
             }
         }
     }
@@ -587,7 +608,7 @@ class PagingPlayItems(
         } ?: return
 
         when (result) {
-            PreparedApplyResult.Committed -> ticket.markCommitted()
+            PreparedApplyResult.Committed -> ticket.settle()
             PreparedApplyResult.Rejected -> abandonTicket(ticket)
             is PreparedApplyResult.Failed -> {
                 reportPreparedCommitFailure(result.failure)
@@ -650,7 +671,7 @@ class PagingPlayItems(
     }
 
     private fun abandonTicket(ticket: RefreshTicket) {
-        if (ticket.markAbandoned()) invokeAbandonCallback(ticket.onAbandoned)
+        if (ticket.settle()) invokeAbandonCallback(ticket.onAbandoned)
     }
 
     private fun invokeAbandonCallback(callback: () -> Unit) {

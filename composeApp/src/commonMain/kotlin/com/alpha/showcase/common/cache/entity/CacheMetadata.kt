@@ -70,7 +70,15 @@ data class CacheMetadata(
      * and migrated databases have the identical column definition.
      */
     @ColumnInfo(name = "committed_sync_version", defaultValue = "0")
-    val committedSyncVersion: Long = 0
+    val committedSyncVersion: Long = 0,
+
+    /**
+     * Highest generation reserved for this source, including a scan that has
+     * not emitted any items yet or has failed. Only the latest reservation can
+     * publish its result. Readers still pin to [committedSyncVersion].
+     */
+    @ColumnInfo(name = "last_reserved_sync_version", defaultValue = "0")
+    val lastReservedSyncVersion: Long = 0,
 ) {
     fun isValid() = status != STATUS_INVALID
 

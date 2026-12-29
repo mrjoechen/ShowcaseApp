@@ -6,7 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import com.alpha.showcase.common.mtphoto.MTPhotoFile
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -15,6 +17,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PlaybackSourceRefreshTest {
+    private val hour = 3_600_000L
+
     @Test
     fun pendingDeletionKeepsTheTimerPausedUntilTheSuccessorPageArrives() = runTest {
         val nextPage = CompletableDeferred<List<Any>>()
@@ -45,6 +49,28 @@ class PlaybackSourceRefreshTest {
         assertEquals(stableMediaKey(before), stableMediaKey(renamed))
         val successor = listSuccessors(listOf("removed", before, "last"), listOf("last", renamed))
         assertEquals(1, successor("removed"))
+    }
+
+    @Test
+    fun finitePagerKeepsTheComposedPageKeyUntilRemeasure() = runTest {
+        val data = PagingPlayItems(3, listOf("a", "b", "c"), coroutineScope = backgroundScope,
+            loadPage = { _, _ -> listOf("new", "a", "b") })
+        val controller = FinitePagerCountController(data) { null }
+        val pager = PagerState(currentPage = 0) { controller.displayCount }
+        val visibleKey = controller.pageKey(0)
+        val removedKey = controller.pageKey(2)
+        backgroundScope.launch { controller.observeAndReconcile(pager) }
+        testScheduler.runCurrent()
+        data.refresh(3)
+        testScheduler.runCurrent()
+        Snapshot.sendApplyNotifications()
+        testScheduler.runCurrent()
+
+        // The old composition can recompose before the pager receives its new index.
+        assertEquals("new", controller.item(0))
+        assertEquals(1, controller.pageForKey(visibleKey))
+        assertEquals("a", controller.item(checkNotNull(controller.pageForKey(visibleKey))))
+        assertEquals(null, controller.pageForKey(removedKey))
     }
 
     @Test
@@ -89,7 +115,7 @@ class PlaybackSourceRefreshTest {
     fun overdueRefreshWaitsForVisibilityAndRunsOnceOnResume() = runTest {
         val visible = mutableStateOf(true)
         var calls = 0
-        backgroundScope.launch { runSourceRefreshLoop(1, { visible.value }) { calls++ } }
+        backgroundScope.launch { runSourceRefreshLoop({ 1 }, { visible.value }) { calls++ } }
         testScheduler.advanceTimeBy(1_800_000L)
         visible.value = false
         Snapshot.sendApplyNotifications()
@@ -97,6 +123,45 @@ class PlaybackSourceRefreshTest {
         assertEquals(0, calls)
         visible.value = true
         Snapshot.sendApplyNotifications()
+        testScheduler.runCurrent()
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun hidingAsTheDeadlineArrivesDefersTheScanUntilResume() = runTest {
+        val visible = mutableStateOf(true)
+        var calls = 0
+        backgroundScope.launch { runSourceRefreshLoop({ 1 }, { visible.value }) { calls++ } }
+        testScheduler.runCurrent()
+        backgroundScope.launch {
+            delay(hour)
+            visible.value = false
+            Snapshot.sendApplyNotifications()
+        }
+        testScheduler.advanceTimeBy(hour + 1)
+        assertEquals(0, calls)
+        visible.value = true
+        Snapshot.sendApplyNotifications()
+        testScheduler.runCurrent()
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun changingIntervalWhileHiddenReplacesAnOverdueRefresh() = runTest {
+        val visible = mutableStateOf(false)
+        val hours = mutableIntStateOf(1)
+        var calls = 0
+        backgroundScope.launch {
+            runSourceRefreshLoop({ hours.intValue }, { visible.value }) { calls++ }
+        }
+        testScheduler.advanceTimeBy(2 * hour)
+        hours.intValue = 3
+        Snapshot.sendApplyNotifications()
+        testScheduler.runCurrent()
+        visible.value = true
+        Snapshot.sendApplyNotifications()
+        testScheduler.advanceTimeBy(3 * hour)
+        assertEquals(0, calls)
         testScheduler.runCurrent()
         assertEquals(1, calls)
     }
@@ -143,12 +208,12 @@ class PlaybackSourceRefreshTest {
         var refreshes = 0
         val gate = CompletableDeferred<Unit>()
         val job = launch {
-            runSourceRefreshLoop(3) {
+            runSourceRefreshLoop({ 3 }) {
                 if (++refreshes == 1) error("network unavailable")
                 gate.await()
             }
         }
-        val interval = 3 * 3_600_000L
+        val interval = 3 * hour
         testScheduler.advanceTimeBy(interval)
         assertEquals(0, refreshes)
         testScheduler.runCurrent()
@@ -165,9 +230,120 @@ class PlaybackSourceRefreshTest {
     @Test
     fun offNeverRequestsAnUpdate() = runTest {
         var calls = 0
-        backgroundScope.launch { runSourceRefreshLoop(0) { calls++ } }
-        testScheduler.advanceTimeBy(48 * 3_600_000L)
+        backgroundScope.launch { runSourceRefreshLoop({ 0 }) { calls++ } }
+        testScheduler.advanceTimeBy(48 * hour)
         assertEquals(0, calls)
+    }
+
+    @Test
+    fun intervalChangesWhileWaitingRestartTheDelayAndOffCancelsIt() = runTest {
+        val hours = mutableIntStateOf(1)
+        var calls = 0
+        backgroundScope.launch { runSourceRefreshLoop({ hours.intValue }) { calls++ } }
+        testScheduler.advanceTimeBy(hour / 2)
+        hours.intValue = 3
+        Snapshot.sendApplyNotifications()
+        testScheduler.advanceTimeBy(3 * hour)
+        assertEquals(0, calls)
+        testScheduler.runCurrent()
+        assertEquals(1, calls)
+        hours.intValue = 0
+        Snapshot.sendApplyNotifications()
+        testScheduler.advanceTimeBy(24 * hour)
+        assertEquals(1, calls)
+        hours.intValue = 1
+        Snapshot.sendApplyNotifications()
+        testScheduler.advanceTimeBy(hour)
+        assertEquals(1, calls)
+        testScheduler.runCurrent()
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun changingIntervalKeepsOneLongScanAndStartsTheNewDelayAfterItFinishes() = runTest {
+        val hours = mutableIntStateOf(1)
+        val gate = CompletableDeferred<Unit>()
+        var starts = 0
+        var finishes = 0
+        backgroundScope.launch {
+            runSourceRefreshLoop({ hours.intValue }) {
+                starts++
+                gate.await()
+                finishes++
+            }
+        }
+        testScheduler.advanceTimeBy(hour)
+        testScheduler.runCurrent()
+        assertEquals(1, starts)
+        hours.intValue = 3
+        Snapshot.sendApplyNotifications()
+        testScheduler.advanceTimeBy(12 * hour)
+        assertEquals(1, starts)
+        gate.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(1, finishes)
+        testScheduler.advanceTimeBy(3 * hour)
+        assertEquals(1, starts)
+        testScheduler.runCurrent()
+        assertEquals(2, finishes)
+    }
+
+    @Test
+    fun switchingOffDuringAScanLetsItPublishOnceAndPreventsTheNextScan() = runTest {
+        val hours = mutableIntStateOf(1)
+        val gate = CompletableDeferred<Unit>()
+        var published = 0
+        backgroundScope.launch {
+            runSourceRefreshLoop({ hours.intValue }) {
+                gate.await()
+                published++
+            }
+        }
+        testScheduler.advanceTimeBy(hour)
+        testScheduler.runCurrent()
+        hours.intValue = 0
+        Snapshot.sendApplyNotifications()
+        testScheduler.runCurrent()
+        gate.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(1, published)
+        testScheduler.advanceTimeBy(48 * hour)
+        assertEquals(1, published)
+    }
+
+    @Test
+    fun switchingSourceOrLeavingPlaybackCancelsTheSessionScanAndTimer() = runTest {
+        val events = mutableListOf<String>()
+        fun play(source: String) = backgroundScope.launch {
+            runPagingSession(
+                warningDelayMillis = 0,
+                shouldWarn = false,
+                load = { session ->
+                    session.launch {
+                        runSourceRefreshLoop({ 1 }) {
+                            events += "start $source"
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                events += "stop $source"
+                            }
+                        }
+                    }
+                },
+                onLoaded = {},
+                onWarning = {},
+            )
+        }
+        val first = play("a")
+        testScheduler.advanceTimeBy(hour)
+        testScheduler.runCurrent()
+        first.cancelAndJoin()
+        val next = play("b")
+        testScheduler.advanceTimeBy(hour)
+        testScheduler.runCurrent()
+        next.cancelAndJoin()
+        testScheduler.advanceTimeBy(24 * hour)
+        assertEquals(listOf("start a", "stop a", "start b", "stop b"), events)
     }
 
     @Test

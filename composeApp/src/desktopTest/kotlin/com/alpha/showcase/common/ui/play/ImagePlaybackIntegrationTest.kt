@@ -146,6 +146,10 @@ class ImagePlaybackIntegrationTest {
         SlideImagePager(it, showProgress = false)
     }
 
+    @Test fun verticalSlideKeepsVisiblePhotoOnSameCountRefresh() = assertRefreshKeepsPhotos {
+        SlideImagePager(it, vertical = true, showProgress = false)
+    }
+
     @Test fun cubeKeepsVisiblePhotoOnSameCountRefresh() = assertRefreshKeepsPhotos {
         CubePager(5000L, it, fitSize = false, showProgress = false)
     }

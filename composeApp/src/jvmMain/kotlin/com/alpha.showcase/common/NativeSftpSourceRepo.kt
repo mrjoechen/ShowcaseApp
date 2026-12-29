@@ -8,17 +8,21 @@ import com.alpha.showcase.common.utils.getExtension
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.Vector
 
-class NativeSftpSourceRepo : SftpSourceRepo {
-
-    private var jsch: JSch? = null
-    private var session: Session? = null
-    private var sftpChannel: ChannelSftp? = null
+class NativeSftpSourceRepo(
+    private val openChannel: (Session, Int) -> ChannelSftp = { session, timeout ->
+        session.connect(timeout)
+        session.openChannel("sftp") as ChannelSftp
+    },
+) : SftpSourceRepo {
 
     override suspend fun getItem(remoteApi: Sftp): Result<NetworkFile> {
         TODO("Not yet implemented")
@@ -27,61 +31,78 @@ class NativeSftpSourceRepo : SftpSourceRepo {
     override suspend fun getItems(
         remoteApi: Sftp,
         recursive: Boolean,
-        filter: ((NetworkFile) -> Boolean)?
-    ): Result<List<NetworkFile>> {
-        return try {
-            initConnection(remoteApi, 15000)
-            val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
-            val files = withContext(Dispatchers.IO){
-                withTimeout(30000) { // 30 second timeout for file operations
-                    if (recursive) {
-                        listFilesRecursively(remoteApi, path) // Max depth 5
-                    } else {
-                        listFiles(remoteApi, path)
+        filter: ((NetworkFile) -> Boolean)?,
+    ): Result<List<NetworkFile>> = withConnection(remoteApi, 30_000, "SFTP operation") { path ->
+        val files = if (recursive) listFilesRecursively(remoteApi, path) else listFiles(remoteApi, path)
+        if (filter == null) files else files.filter(filter)
+    }
+
+    override suspend fun getFileDirItems(remoteApi: Sftp): Result<List<NetworkFile>> =
+        withConnection(remoteApi, 15_000, "SFTP directory listing") { path ->
+            listFilesAndDirs(remoteApi, path)
+        }
+
+    // Keep the handles local. A cancelled blocking listing can outlive its playback page.
+    private suspend fun withConnection(
+        remoteApi: Sftp,
+        timeoutMillis: Long,
+        operation: String,
+        fetch: suspend ChannelSftp.(String) -> List<NetworkFile>,
+    ): Result<List<NetworkFile>> = try {
+        withContext(Dispatchers.IO) {
+            val session = JSch().getSession(remoteApi.user, remoteApi.host, remoteApi.port)
+            var channel: ChannelSftp? = null
+            try {
+                val client = withTimeout(15_000) {
+                    session.setPassword(RConfig.decryptBlocking(remoteApi.passwd))
+                    session.setConfig("StrictHostKeyChecking", "no")
+                    session.setConfig("file.encoding", "UTF-8")
+                    session.timeout = 15_000
+                    openChannel(session, 15_000).also {
+                        channel = it
+                        currentCoroutineContext().ensureActive()
+                        it.connect(15_000)
+                        it.setFilenameEncoding("UTF-8")
                     }
                 }
-            }
-            
-            val filteredFiles = files.filter { filter?.invoke(it) ?: true }
-            Result.success(filteredFiles)
-        } catch (e: TimeoutCancellationException) {
-            e.printStackTrace()
-            Result.failure(Exception("SFTP operation timed out"))
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(e)
-        } finally {
-            closeConnection()
-        }
-    }
-
-    private suspend fun initConnection(remoteApi: Sftp, timeout: Long = 15000) {
-        withContext(Dispatchers.IO){
-            withTimeout(timeout){
-                jsch = JSch()
-                session = jsch!!.getSession(remoteApi.user, remoteApi.host, remoteApi.port)
-                session!!.setPassword(RConfig.decryptBlocking(remoteApi.passwd))
-                session!!.setConfig("StrictHostKeyChecking", "no")
-                // 设置编码为 UTF-8 以支持中文文件名
-                session!!.setConfig("file.encoding", "UTF-8")
-                // Configure session timeouts
-                session!!.timeout = timeout.toInt()
-                session!!.connect(timeout.toInt())
-                val channel = session!!.openChannel("sftp")
-                channel.connect(timeout.toInt())
-                sftpChannel = channel as ChannelSftp
-                // 设置 SFTP 通道编码
-                sftpChannel!!.setFilenameEncoding("UTF-8")
+                val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
+                Result.success(withTimeout(timeoutMillis) { client.fetch(path) })
+            } finally {
+                try {
+                    channel?.exit()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+                try {
+                    session.disconnect()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
             }
         }
+    } catch (e: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(Exception("$operation timed out", e))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(e)
     }
 
-    private fun listFiles(remoteApi: Sftp, path: String): List<NetworkFile> {
+    private suspend fun ChannelSftp.readDirectory(path: String): Vector<ChannelSftp.LsEntry> {
+        currentCoroutineContext().ensureActive()
+        @Suppress("UNCHECKED_CAST")
+        val entries = ls(path) as Vector<ChannelSftp.LsEntry>
+        currentCoroutineContext().ensureActive()
+        return entries
+    }
+
+    private suspend fun ChannelSftp.listFiles(remoteApi: Sftp, path: String): List<NetworkFile> {
         val files = mutableListOf<NetworkFile>()
         
         try {
-            @Suppress("UNCHECKED_CAST")
-            val entries = sftpChannel!!.ls(path) as Vector<ChannelSftp.LsEntry>
+            val entries = readDirectory(path)
             
             for (entry in entries) {
                 if (entry.filename == "." || entry.filename == "..") continue
@@ -112,12 +133,11 @@ class NativeSftpSourceRepo : SftpSourceRepo {
         return files
     }
 
-    private fun listFilesRecursively(remoteApi: Sftp, path: String): List<NetworkFile> {
+    private suspend fun ChannelSftp.listFilesRecursively(remoteApi: Sftp, path: String): List<NetworkFile> {
         val allFiles = mutableListOf<NetworkFile>()
         
         try {
-            @Suppress("UNCHECKED_CAST")
-            val entries = sftpChannel!!.ls(path) as Vector<ChannelSftp.LsEntry>
+            val entries = readDirectory(path)
             
             for (entry in entries) {
                 if (entry.filename == "." || entry.filename == "..") continue
@@ -150,49 +170,11 @@ class NativeSftpSourceRepo : SftpSourceRepo {
         return allFiles
     }
 
-    private suspend fun closeConnection() {
-        try {
-            withContext(Dispatchers.IO){
-                sftpChannel?.exit()
-                session?.disconnect()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            sftpChannel = null
-            session = null
-            jsch = null
-        }
-    }
-
-    override suspend fun getFileDirItems(remoteApi: Sftp): Result<List<NetworkFile>> {
-        return try {
-            initConnection(remoteApi, 15000)
-            val path = if (remoteApi.path.startsWith("/")) remoteApi.path else "/${remoteApi.path}"
-            val files = withContext(Dispatchers.IO){
-                withTimeout(15000) { // 15 second timeout for directory listing
-                    listFilesAndDirs(remoteApi, path)
-                }
-            }
-            
-            Result.success(files)
-        } catch (e: TimeoutCancellationException) {
-            e.printStackTrace()
-            Result.failure(Exception("SFTP directory listing timed out"))
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Result.failure(e)
-        } finally {
-            closeConnection()
-        }
-    }
-    
-    private fun listFilesAndDirs(remoteApi: Sftp, path: String): List<NetworkFile> {
+    private suspend fun ChannelSftp.listFilesAndDirs(remoteApi: Sftp, path: String): List<NetworkFile> {
         val files = mutableListOf<NetworkFile>()
         
         try {
-            @Suppress("UNCHECKED_CAST")
-            val entries = sftpChannel!!.ls(path) as Vector<ChannelSftp.LsEntry>
+            val entries = readDirectory(path)
             
             for (entry in entries) {
                 if (entry.filename == "." || entry.filename == "..") continue

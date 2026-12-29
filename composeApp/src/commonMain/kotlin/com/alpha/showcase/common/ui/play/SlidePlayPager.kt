@@ -78,6 +78,26 @@ fun SlideImagePager(
 
   var showOpButton by remember { mutableStateOf(false) }
 
+  @Composable
+  fun SlidePage(index: Int) {
+    // requestScrollToPage schedules a remeasure. Until then a retained page can
+    // recompose with its old index, so resolve its key against the adopted list.
+    val key = remember(countController, index) { countController.pageKey(index) }
+    val page = countController.pageForKey(key) ?: return
+    val mediaState = media(page)
+    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
+    PagerCard(pageOffset) {
+      PagerItem(
+        state = mediaState,
+        active = page == pagerState.currentPage,
+        onInteraction = { mediaState.interact(overlayConfig, it) },
+      ) {
+        currentData = it
+        if (vertical) showOpButton = false
+      }
+    }
+  }
+
   LaunchedEffect(showOpButton) {
     if (showOpButton) {
       delay(5000) // Wait for 10 seconds
@@ -100,46 +120,13 @@ fun SlideImagePager(
         state = pagerState, key = countController::pageKey, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
-      ) { page ->
-
-        // Calculate the absolute offset for the current page from the
-        // scroll position. We use the absolute value which allows us to mirror
-        // any effects for both directions
-        val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
-        PagerCard(pageOffset) {
-          val mediaState = media(page)
-          PagerItem(
-            state = mediaState,
-            active = page == pagerState.currentPage,
-            onInteraction = { mediaState.interact(overlayConfig, it) },
-          ) {
-            currentData = it
-            showOpButton = false
-          }
-        }
-      }
+      ) { page -> SlidePage(page) }
     } else {
       HorizontalPager(
         state = pagerState, key = countController::pageKey, modifier = Modifier
           .fillMaxSize()
           .focusRequester(focusRequester)
-      ) { page ->
-
-        // Calculate the absolute offset for the current page from the
-        // scroll position. We use the absolute value which allows us to mirror
-        // any effects for both directions
-        val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
-        PagerCard(pageOffset) {
-          val mediaState = media(page)
-          PagerItem(
-            state = mediaState,
-            active = page == pagerState.currentPage,
-            onInteraction = { mediaState.interact(overlayConfig, it) },
-          ) {
-            currentData = it
-          }
-        }
-      }
+      ) { page -> SlidePage(page) }
     }
 
 

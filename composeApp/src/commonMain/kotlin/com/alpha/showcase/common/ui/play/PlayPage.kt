@@ -74,12 +74,13 @@ import isDesktop
 import isMobile
 import isWeb
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import com.alpha.showcase.common.ui.view.ContainedLoadingIndicator
@@ -97,16 +98,26 @@ import showcaseapp.composeapp.generated.resources.the_number_of_files_may_be_too
 const val LOADING_WARNING_TIME = 5000L
 const val DEFAULT_PERIOD = 5000L
 
+@OptIn(ExperimentalCoroutinesApi::class)
 internal suspend fun runSourceRefreshLoop(
-    intervalHours: Int,
+    intervalHours: () -> Int,
     isVisible: () -> Boolean = { true },
     refresh: suspend () -> Unit,
 ) {
-    if (intervalHours <= 0) return
+    // An interval change replaces only the wait. Once a scan starts, it belongs
+    // to the playback session and the next delay starts after that scan finishes.
+    val deadlines = snapshotFlow(intervalHours).transformLatest { hours ->
+        if (hours > 0) {
+            delay(hours.hours)
+            emit(hours)
+        }
+    }
     while (true) {
-        delay(intervalHours.hours)
-        // Keep the deadline across focus changes. If overdue, scan once on resume.
-        snapshotFlow(isVisible).first { it }
+        val due = deadlines.first()
+        // Check visibility after delivery. A hidden page keeps its deadline
+        // unless the user selects a new interval before returning.
+        snapshotFlow { isVisible() || intervalHours() != due }.first { it }
+        if (due != intervalHours()) continue
         try {
             refresh()
         } catch (cancelled: CancellationException) {
@@ -238,16 +249,14 @@ fun PlayPage(remoteApi: RemoteApi, onBack: () -> Unit = {}) {
                         )
                         val initial = loadSource(forceRefresh = false)
                         sessionScope.launch {
-                            snapshotFlow { refreshHours }.collectLatest { hours ->
-                                runSourceRefreshLoop(hours, isVisible = { visible }) {
-                                    val items = (pagingState as? UiState.Content)?.data
-                                    if (items != null) {
-                                        items.refreshSource()
-                                    } else {
-                                        // A source that was empty on entry may now have media.
-                                        val retry = loadSource(forceRefresh = true)
-                                        if (retry is UiState.Content) pagingState = retry
-                                    }
+                            runSourceRefreshLoop({ refreshHours }, isVisible = { visible }) {
+                                val items = (pagingState as? UiState.Content)?.data
+                                if (items != null) {
+                                    items.refreshSource()
+                                } else {
+                                    // A source that was empty on entry may now have media.
+                                    val retry = loadSource(forceRefresh = true)
+                                    if (retry is UiState.Content) pagingState = retry
                                 }
                             }
                         }

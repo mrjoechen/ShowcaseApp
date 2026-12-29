@@ -22,5 +22,5 @@ interface CacheMetadataDao {
     suspend fun getBySource(sourceType: String, sourceKey: String): CacheMetadata?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertOrReplace(metadata: CacheMetadata)
+    suspend fun insertOrReplace(metadata: CacheMetadata): Long
 }
